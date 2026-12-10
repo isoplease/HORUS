@@ -1,6 +1,6 @@
 [package]
 name = "horus"
-version = "0.2.35"
+version = "1.0.0"
 description = "HORUS real-time Windows system observatory"
 authors = ["isoplease"]
 license = "MIT"

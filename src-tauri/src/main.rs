@@ -13,7 +13,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
+use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
@@ -26,9 +26,91 @@ struct TelemetryState {
     networks: Mutex<Networks>,
     disks: Mutex<Disks>,
     hardware: HardwareInfo,
-    gpu_percent: Arc<AtomicU32>,
-    gpu_memory_used_bytes: Arc<AtomicU64>,
+    counters: Arc<CounterSamples>,
     monitoring_active: Arc<AtomicBool>,
+}
+
+/// Values produced by the background PDH sampler (GPU load, GPU memory and
+/// physical-disk throughput). Updated once per second while monitoring is active.
+#[derive(Default)]
+struct CounterSamples {
+    gpu_percent: AtomicU32,
+    gpu_memory_used_bytes: AtomicU64,
+    disk_read_bytes_per_sec: AtomicU64,
+    disk_write_bytes_per_sec: AtomicU64,
+}
+
+impl CounterSamples {
+    fn reset(&self) {
+        self.gpu_percent.store(0f32.to_bits(), Ordering::Relaxed);
+        self.gpu_memory_used_bytes.store(0, Ordering::Relaxed);
+        self.disk_read_bytes_per_sec.store(0, Ordering::Relaxed);
+        self.disk_write_bytes_per_sec.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Runs a telemetry job on Tauri's blocking thread pool so native queries never
+/// stall the window's main thread.
+async fn run_telemetry_job<T, F>(app: tauri::AppHandle, job: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&TelemetryState) -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<TelemetryState>();
+        if !state.monitoring_active.load(Ordering::Relaxed) {
+            return Err("MONITORING_PAUSED".to_string());
+        }
+        job(state.inner())
+    })
+    .await
+    .map_err(|error| format!("Telemetry worker failed: {error}"))?
+}
+
+fn now_millis() -> Result<u128, String> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_millis())
+}
+
+/// Returns false for loopback, virtual, tunnel and filter-driver interfaces so
+/// that the same traffic is not counted more than once.
+fn is_counted_network_interface(name: &str) -> bool {
+    const EXCLUDED: [&str; 24] = [
+        "loopback",
+        "pseudo-interface",
+        "vethernet",
+        "hyper-v",
+        "virtualbox",
+        "vmware",
+        "vmnet",
+        "docker",
+        "wsl",
+        "tailscale",
+        "wireguard",
+        "wintun",
+        "zerotier",
+        "openvpn",
+        "tap-windows",
+        "nordlynx",
+        "isatap",
+        "teredo",
+        "6to4",
+        "lightweight filter",
+        "packet scheduler",
+        "native mac",
+        "npcap",
+        "kernel debug",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if EXCLUDED.iter().any(|needle| lower.contains(needle)) {
+        return false;
+    }
+    // Filter-driver bindings are exposed as "<adapter>-<driver>-0000".
+    !lower
+        .rsplit_once('-')
+        .is_some_and(|(_, tail)| tail.len() == 4 && tail.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 static COMPACT_LAYOUT_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -72,8 +154,6 @@ struct ProcessSample {
     name: String,
     cpu_percent: f32,
     memory_bytes: u64,
-    disk_read_bytes: u64,
-    disk_write_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -121,14 +201,14 @@ struct CoreSnapshot {
     used_swap_bytes: u64,
     received_bytes: u64,
     transmitted_bytes: u64,
+    disk_read_bytes_per_sec: u64,
+    disk_write_bytes_per_sec: u64,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProcessSnapshot {
     timestamp_ms: u128,
-    disk_read_bytes: u64,
-    disk_write_bytes: u64,
     process_count: usize,
     top_processes: Vec<ProcessSample>,
 }
@@ -140,11 +220,7 @@ struct DiskSnapshot {
     disks: Vec<DiskSample>,
 }
 
-#[tauri::command]
-fn get_core_snapshot(state: tauri::State<'_, TelemetryState>) -> Result<CoreSnapshot, String> {
-    if !state.monitoring_active.load(Ordering::Relaxed) {
-        return Err("MONITORING_PAUSED".to_string());
-    }
+fn collect_core_snapshot(state: &TelemetryState) -> Result<CoreSnapshot, String> {
     let mut system = state
         .core_system
         .lock()
@@ -158,14 +234,31 @@ fn get_core_snapshot(state: tauri::State<'_, TelemetryState>) -> Result<CoreSnap
         .lock()
         .map_err(|_| "Network telemetry state is unavailable".to_string())?;
     networks.refresh(true);
-    let received_bytes = networks.values().map(|network| network.received()).sum();
-    let transmitted_bytes = networks.values().map(|network| network.transmitted()).sum();
+    let sum_traffic = |counted: &dyn Fn(&str) -> bool| {
+        networks
+            .iter()
+            .filter(|(name, _)| counted(name.as_str()))
+            .fold((0u64, 0u64), |(received, transmitted), (_, network)| {
+                (
+                    received.saturating_add(network.received()),
+                    transmitted.saturating_add(network.transmitted()),
+                )
+            })
+    };
+    let has_counted_interface = networks
+        .keys()
+        .any(|name| is_counted_network_interface(name));
+    // If every adapter looks virtual (unusual naming), fall back to all of them
+    // rather than reporting a silent zero.
+    let (received_bytes, transmitted_bytes) = if has_counted_interface {
+        sum_traffic(&is_counted_network_interface)
+    } else {
+        sum_traffic(&|_| true)
+    };
+    let counters = &state.counters;
 
     Ok(CoreSnapshot {
-        timestamp_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis(),
+        timestamp_ms: now_millis()?,
         host_name: System::host_name().unwrap_or_else(|| "Unknown host".to_string()),
         operating_system: System::long_os_version()
             .unwrap_or_else(|| "Unknown Windows version".to_string()),
@@ -176,56 +269,50 @@ fn get_core_snapshot(state: tauri::State<'_, TelemetryState>) -> Result<CoreSnap
         cpu_model: state.hardware.cpu_model.clone(),
         gpu_model: state.hardware.gpu_model.clone(),
         gpu_memory_bytes: state.hardware.gpu_memory_bytes,
-        gpu_memory_used_bytes: state
+        gpu_memory_used_bytes: counters
             .gpu_memory_used_bytes
             .load(Ordering::Relaxed)
             .min(state.hardware.gpu_memory_bytes),
-        gpu_percent: f32::from_bits(state.gpu_percent.load(Ordering::Relaxed)),
+        gpu_percent: f32::from_bits(counters.gpu_percent.load(Ordering::Relaxed)),
         total_memory_bytes: system.total_memory(),
         used_memory_bytes: system.used_memory(),
         total_swap_bytes: system.total_swap(),
         used_swap_bytes: system.used_swap(),
         received_bytes,
         transmitted_bytes,
+        disk_read_bytes_per_sec: counters.disk_read_bytes_per_sec.load(Ordering::Relaxed),
+        disk_write_bytes_per_sec: counters.disk_write_bytes_per_sec.load(Ordering::Relaxed),
     })
 }
 
 #[tauri::command]
-fn get_process_snapshot(
-    state: tauri::State<'_, TelemetryState>,
-) -> Result<ProcessSnapshot, String> {
-    if !state.monitoring_active.load(Ordering::Relaxed) {
-        return Err("MONITORING_PAUSED".to_string());
-    }
+async fn get_core_snapshot(app: tauri::AppHandle) -> Result<CoreSnapshot, String> {
+    run_telemetry_job(app, collect_core_snapshot).await
+}
+
+fn collect_process_snapshot(state: &TelemetryState) -> Result<ProcessSnapshot, String> {
     let mut system = state
         .process_system
         .lock()
         .map_err(|_| "Process telemetry state is unavailable".to_string())?;
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    // Only CPU and memory are displayed, so skip disk counters, executable
+    // paths and command lines on every refresh.
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cpu().with_memory(),
+    );
     let cpu_divisor = system.cpus().len().max(1) as f32;
     let mut top_processes = system
         .processes()
         .iter()
-        .map(|(pid, process)| {
-            let disk = process.disk_usage();
-            ProcessSample {
-                pid: pid.as_u32(),
-                name: process.name().to_string_lossy().into_owned(),
-                cpu_percent: (process.cpu_usage() / cpu_divisor).clamp(0.0, 100.0),
-                memory_bytes: process.memory(),
-                disk_read_bytes: disk.read_bytes,
-                disk_write_bytes: disk.written_bytes,
-            }
+        .map(|(pid, process)| ProcessSample {
+            pid: pid.as_u32(),
+            name: process.name().to_string_lossy().into_owned(),
+            cpu_percent: (process.cpu_usage() / cpu_divisor).clamp(0.0, 100.0),
+            memory_bytes: process.memory(),
         })
         .collect::<Vec<_>>();
-    let disk_read_bytes = top_processes
-        .iter()
-        .map(|process| process.disk_read_bytes)
-        .sum();
-    let disk_write_bytes = top_processes
-        .iter()
-        .map(|process| process.disk_write_bytes)
-        .sum();
     top_processes.sort_by(|left, right| {
         right
             .cpu_percent
@@ -235,22 +322,18 @@ fn get_process_snapshot(
     top_processes.truncate(7);
 
     Ok(ProcessSnapshot {
-        timestamp_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis(),
-        disk_read_bytes,
-        disk_write_bytes,
+        timestamp_ms: now_millis()?,
         process_count: system.processes().len(),
         top_processes,
     })
 }
 
 #[tauri::command]
-fn get_disk_snapshot(state: tauri::State<'_, TelemetryState>) -> Result<DiskSnapshot, String> {
-    if !state.monitoring_active.load(Ordering::Relaxed) {
-        return Err("MONITORING_PAUSED".to_string());
-    }
+async fn get_process_snapshot(app: tauri::AppHandle) -> Result<ProcessSnapshot, String> {
+    run_telemetry_job(app, collect_process_snapshot).await
+}
+
+fn collect_disk_snapshot(state: &TelemetryState) -> Result<DiskSnapshot, String> {
     let mut disks = state
         .disks
         .lock()
@@ -267,12 +350,14 @@ fn get_disk_snapshot(state: tauri::State<'_, TelemetryState>) -> Result<DiskSnap
         .collect();
 
     Ok(DiskSnapshot {
-        timestamp_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| error.to_string())?
-            .as_millis(),
+        timestamp_ms: now_millis()?,
         disks: disk_samples,
     })
+}
+
+#[tauri::command]
+async fn get_disk_snapshot(app: tauri::AppHandle) -> Result<DiskSnapshot, String> {
+    run_telemetry_job(app, collect_disk_snapshot).await
 }
 
 fn parse_gpu_info(value: &str) -> Option<(String, u64)> {
@@ -304,18 +389,74 @@ fn query_windows_gpu() -> (String, u64) {
         .unwrap_or_else(|| ("Unknown GPU".to_string(), 0))
 }
 
+/// Reads every instance of a PDH counter as (instance name, value) pairs.
+/// Instances whose value is not valid yet (e.g. the first sample of a rate
+/// counter) are skipped.
 #[cfg(windows)]
-fn start_gpu_usage_sampler(target: Arc<AtomicU32>, memory_target: Arc<AtomicU64>, monitoring_active: Arc<AtomicBool>) {
+unsafe fn read_counter_items(
+    counter: windows::Win32::System::Performance::PDH_HCOUNTER,
+) -> Vec<(String, f64)> {
+    use windows::Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::Performance::{
+            PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+            PDH_MORE_DATA,
+        },
+    };
+
+    if counter.0.is_null() {
+        return Vec::new();
+    }
+    let mut buffer_size = 0u32;
+    let mut item_count = 0u32;
+    let status = PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buffer_size,
+        &mut item_count,
+        None,
+    );
+    if status != PDH_MORE_DATA || buffer_size == 0 || item_count == 0 {
+        return Vec::new();
+    }
+    let word_size = std::mem::size_of::<usize>();
+    let mut storage = vec![0usize; (buffer_size as usize).div_ceil(word_size)];
+    let items = storage.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    if PdhGetFormattedCounterArrayW(
+        counter,
+        PDH_FMT_DOUBLE,
+        &mut buffer_size,
+        &mut item_count,
+        Some(items),
+    ) != ERROR_SUCCESS.0
+    {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts(items, item_count as usize)
+        .iter()
+        .filter_map(|item| {
+            let value = item.FmtValue.Anonymous.doubleValue;
+            (item.FmtValue.CStatus == ERROR_SUCCESS.0 && value.is_finite() && value >= 0.0)
+                .then(|| (item.szName.to_string().unwrap_or_default(), value))
+        })
+        .collect()
+}
+
+/// Background sampler for Windows performance counters:
+/// - GPU engine utilization (busiest engine) and dedicated GPU memory
+/// - Physical disk read/write throughput (`PhysicalDisk(_Total)`), which only
+///   counts real storage I/O, unlike per-process I/O counters that also include
+///   network and device traffic.
+#[cfg(windows)]
+fn start_counter_sampler(samples: Arc<CounterSamples>, monitoring_active: Arc<AtomicBool>) {
     std::thread::spawn(move || unsafe {
-        use std::collections::HashMap;
         use windows::{
             core::PCWSTR,
             Win32::{
                 Foundation::ERROR_SUCCESS,
                 System::Performance::{
-                    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-                    PdhGetFormattedCounterArrayW, PdhOpenQueryW, PDH_FMT_COUNTERVALUE_ITEM_W,
-                    PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+                    PdhAddEnglishCounterW, PdhCollectQueryData, PdhOpenQueryW, PDH_HCOUNTER,
+                    PDH_HQUERY,
                 },
             },
         };
@@ -324,116 +465,86 @@ fn start_gpu_usage_sampler(target: Arc<AtomicU32>, memory_target: Arc<AtomicU64>
         if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != ERROR_SUCCESS.0 {
             return;
         }
+        let add_counter = |path: &str| {
+            let wide = path
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>();
+            let mut counter = PDH_HCOUNTER::default();
+            if PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter)
+                != ERROR_SUCCESS.0
+            {
+                return PDH_HCOUNTER::default();
+            }
+            counter
+        };
+        let gpu_engine_counter = add_counter("\\GPU Engine(*)\\Utilization Percentage");
+        let gpu_memory_counter = add_counter("\\GPU Adapter Memory(*)\\Dedicated Usage");
+        let disk_read_counter = add_counter("\\PhysicalDisk(_Total)\\Disk Read Bytes/sec");
+        let disk_write_counter = add_counter("\\PhysicalDisk(_Total)\\Disk Write Bytes/sec");
 
-        let path = "\\GPU Engine(*)\\Utilization Percentage"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let mut counter = PDH_HCOUNTER::default();
-        if PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut counter) != ERROR_SUCCESS.0 {
-            let _ = PdhCloseQuery(query);
-            return;
-        }
-        let memory_path = "\\GPU Adapter Memory(*)\\Dedicated Usage"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let mut memory_counter = PDH_HCOUNTER::default();
-        let _ = PdhAddEnglishCounterW(query, PCWSTR(memory_path.as_ptr()), 0, &mut memory_counter);
-
+        let mut baseline_ready = false;
         loop {
             if !monitoring_active.load(Ordering::Relaxed) {
-                target.store(0f32.to_bits(), Ordering::Relaxed);
+                samples.reset();
+                baseline_ready = false;
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
-            if PdhCollectQueryData(query) == ERROR_SUCCESS.0 {
-                if !memory_counter.0.is_null() {
-                    let mut buffer_size = 0u32;
-                    let mut item_count = 0u32;
-                    let status = PdhGetFormattedCounterArrayW(
-                        memory_counter,
-                        PDH_FMT_DOUBLE,
-                        &mut buffer_size,
-                        &mut item_count,
-                        None,
-                    );
-                    if status == PDH_MORE_DATA && buffer_size > 0 && item_count > 0 {
-                        let word_size = std::mem::size_of::<usize>();
-                        let mut storage = vec![0usize; (buffer_size as usize).div_ceil(word_size)];
-                        let items = storage.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                        if PdhGetFormattedCounterArrayW(
-                            memory_counter,
-                            PDH_FMT_DOUBLE,
-                            &mut buffer_size,
-                            &mut item_count,
-                            Some(items),
-                        ) == ERROR_SUCCESS.0
-                        {
-                            let used = std::slice::from_raw_parts(items, item_count as usize)
-                                .iter()
-                                .filter_map(|item| {
-                                    let value = item.FmtValue.Anonymous.doubleValue;
-                                    (item.FmtValue.CStatus == ERROR_SUCCESS.0 && value.is_finite() && value > 0.0)
-                                        .then_some(value as u64)
-                                })
-                                .fold(0u64, u64::saturating_add);
-                            memory_target.store(used, Ordering::Relaxed);
-                        }
-                    }
-                }
-                let mut buffer_size = 0u32;
-                let mut item_count = 0u32;
-                let status = PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_DOUBLE,
-                    &mut buffer_size,
-                    &mut item_count,
-                    None,
-                );
-                if status == PDH_MORE_DATA && buffer_size > 0 && item_count > 0 {
-                    let word_size = std::mem::size_of::<usize>();
-                    let mut storage = vec![0usize; (buffer_size as usize).div_ceil(word_size)];
-                    let items = storage.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-                    if PdhGetFormattedCounterArrayW(
-                        counter,
-                        PDH_FMT_DOUBLE,
-                        &mut buffer_size,
-                        &mut item_count,
-                        Some(items),
-                    ) == ERROR_SUCCESS.0
-                    {
-                        let mut engines = HashMap::<String, f64>::new();
-                        for item in std::slice::from_raw_parts(items, item_count as usize) {
-                            let value = item.FmtValue.Anonymous.doubleValue;
-                            if item.FmtValue.CStatus != ERROR_SUCCESS.0
-                                || !value.is_finite()
-                                || value <= 0.0
-                            {
-                                continue;
-                            }
-                            let name = item.szName.to_string().unwrap_or_default();
-                            let engine = name
-                                .find("_luid_")
-                                .map(|start| &name[start + 1..])
-                                .unwrap_or(name.as_str());
-                            *engines.entry(engine.to_string()).or_default() += value;
-                        }
-                        let busiest_engine = engines
-                            .into_values()
-                            .fold(0.0_f64, f64::max)
-                            .clamp(0.0, 100.0) as f32;
-                        target.store(busiest_engine.to_bits(), Ordering::Relaxed);
-                    }
-                }
+            if PdhCollectQueryData(query) != ERROR_SUCCESS.0 {
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
             }
+            if !baseline_ready {
+                // Rate counters need two collections; take a fresh baseline after
+                // a pause so paused time is not averaged into the first value.
+                baseline_ready = true;
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+
+            let gpu_memory_used = read_counter_items(gpu_memory_counter)
+                .into_iter()
+                .fold(0u64, |total, (_, value)| total.saturating_add(value as u64));
+            samples
+                .gpu_memory_used_bytes
+                .store(gpu_memory_used, Ordering::Relaxed);
+
+            let mut engines = HashMap::<String, f64>::new();
+            for (name, value) in read_counter_items(gpu_engine_counter) {
+                let engine = name
+                    .find("_luid_")
+                    .map(|start| name[start + 1..].to_string())
+                    .unwrap_or(name);
+                *engines.entry(engine).or_default() += value;
+            }
+            let busiest_engine = engines
+                .into_values()
+                .fold(0.0_f64, f64::max)
+                .clamp(0.0, 100.0) as f32;
+            samples
+                .gpu_percent
+                .store(busiest_engine.to_bits(), Ordering::Relaxed);
+
+            let sum_rate = |counter| {
+                read_counter_items(counter)
+                    .into_iter()
+                    .fold(0u64, |total, (_, value)| total.saturating_add(value.round() as u64))
+            };
+            samples
+                .disk_read_bytes_per_sec
+                .store(sum_rate(disk_read_counter), Ordering::Relaxed);
+            samples
+                .disk_write_bytes_per_sec
+                .store(sum_rate(disk_write_counter), Ordering::Relaxed);
+
             std::thread::sleep(Duration::from_secs(1));
         }
     });
 }
 
 #[cfg(not(windows))]
-fn start_gpu_usage_sampler(_target: Arc<AtomicU32>, _memory_target: Arc<AtomicU64>, _monitoring_active: Arc<AtomicBool>) {}
+fn start_counter_sampler(_samples: Arc<CounterSamples>, _monitoring_active: Arc<AtomicBool>) {}
 
 #[cfg(not(windows))]
 fn query_windows_gpu() -> (String, u64) {
@@ -692,27 +803,34 @@ fn group_windows_events(events: Vec<WindowsEventRecord>) -> Vec<WindowsEventReco
     grouped
 }
 
-#[tauri::command]
-fn get_windows_events(
-    state: tauri::State<'_, TelemetryState>,
-) -> Result<Vec<WindowsEventRecord>, String> {
-    if !state.monitoring_active.load(Ordering::Relaxed) {
-        return Err("MONITORING_PAUSED".to_string());
-    }
-    let mut events = query_windows_event_log("System", 120)?;
-    for (channel, count) in [
-        ("Application", 60),
-        ("Microsoft-Windows-WindowsUpdateClient/Operational", 30),
-        ("Microsoft-Windows-Diagnostics-Performance/Operational", 20),
-    ] {
-        if let Ok(records) = query_windows_event_log(channel, count) {
-            events.extend(records);
-        }
-    }
+fn collect_windows_events(_state: &TelemetryState) -> Result<Vec<WindowsEventRecord>, String> {
+    // Query all channels in parallel; the slowest channel bounds the total time.
+    let (system_events, optional_events) = std::thread::scope(|scope| {
+        let optional = [
+            ("Application", 60),
+            ("Microsoft-Windows-WindowsUpdateClient/Operational", 30),
+            ("Microsoft-Windows-Diagnostics-Performance/Operational", 20),
+        ]
+        .map(|(channel, count)| scope.spawn(move || query_windows_event_log(channel, count)));
+        let system = query_windows_event_log("System", 120);
+        let optional = optional
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().and_then(Result::ok))
+            .flatten()
+            .collect::<Vec<_>>();
+        (system, optional)
+    });
+    let mut events = system_events?;
+    events.extend(optional_events);
     events.sort_by(|left, right| right.timestamp.cmp(&left.timestamp));
     let mut grouped = group_windows_events(events);
     grouped.truncate(80);
     Ok(grouped)
+}
+
+#[tauri::command]
+async fn get_windows_events(app: tauri::AppHandle) -> Result<Vec<WindowsEventRecord>, String> {
+    run_telemetry_job(app, collect_windows_events).await
 }
 
 #[tauri::command]
@@ -761,6 +879,24 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(decode_utf16_le(&bytes).unwrap(), "<Event>ok</Event>");
+    }
+
+    #[test]
+    fn excludes_virtual_and_filter_network_interfaces() {
+        for counted in ["Ethernet", "Ethernet 2", "Wi-Fi", "Wi-Fi 2"] {
+            assert!(is_counted_network_interface(counted), "{counted} should be counted");
+        }
+        for excluded in [
+            "Loopback Pseudo-Interface 1",
+            "vEthernet (Default Switch)",
+            "Tailscale",
+            "Ethernet-WFP Native MAC Layer LightWeight Filter-0000",
+            "Ethernet-QoS Packet Scheduler-0000",
+            "Wi-Fi-Npcap Packet Driver (NPCAP)-0000",
+            "VirtualBox Host-Only Network",
+        ] {
+            assert!(!is_counted_network_interface(excluded), "{excluded} should be excluded");
+        }
     }
 
     #[test]
@@ -831,13 +967,17 @@ fn set_compact_layout(
             .max(300.0);
         let physical_height = (52.0 * scale).round() as u32;
         let physical_width = (logical_width * scale) as u32;
-        let already_compact = COMPACT_LAYOUT_ENABLED.load(Ordering::Acquire);
         let old_position = window
             .outer_position()
             .map_err(|error| error.to_string())?;
         let old_size = window
             .outer_size()
             .map_err(|error| error.to_string())?;
+        // Keep the left/top edge when the window is already a compact bar: either
+        // compact mode is active, or window-state restored the compact bar at
+        // startup. Only a switch from the full dashboard re-centers the bar.
+        let already_compact = COMPACT_LAYOUT_ENABLED.load(Ordering::Acquire)
+            || old_size.height <= physical_height + (4.0 * scale).round() as u32;
         let monitor_position = monitor.position();
         let monitor_right = monitor_position.x + monitor_size.width as i32;
         let monitor_bottom = monitor_position.y + monitor_size.height as i32;
@@ -919,10 +1059,9 @@ fn main() {
         .filter(|model| !model.is_empty())
         .unwrap_or_else(|| "Unknown CPU".to_string());
     let (gpu_model, gpu_memory_bytes) = query_windows_gpu();
-    let gpu_percent = Arc::new(AtomicU32::new(0f32.to_bits()));
-    let gpu_memory_used_bytes = Arc::new(AtomicU64::new(0));
+    let counters = Arc::new(CounterSamples::default());
     let monitoring_active = Arc::new(AtomicBool::new(false));
-    start_gpu_usage_sampler(Arc::clone(&gpu_percent), Arc::clone(&gpu_memory_used_bytes), Arc::clone(&monitoring_active));
+    start_counter_sampler(Arc::clone(&counters), Arc::clone(&monitoring_active));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -952,8 +1091,7 @@ fn main() {
                 gpu_model,
                 gpu_memory_bytes,
             },
-            gpu_percent,
-            gpu_memory_used_bytes,
+            counters,
             monitoring_active,
         })
         .invoke_handler(tauri::generate_handler![
