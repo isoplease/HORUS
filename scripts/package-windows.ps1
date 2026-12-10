@@ -4,8 +4,13 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $configPath = Join-Path $projectRoot "src-tauri\tauri.conf.json"
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 $version = $config.version
+$releaseNotesPath = Join-Path $projectRoot "docs\release-notes\v$version.md"
 $signingKeyPath = Join-Path $env:USERPROFILE ".tauri\horus-updater-v2.key"
 $signingPasswordPath = Join-Path $env:USERPROFILE ".tauri\horus-updater-v2.password"
+
+if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
+    throw "pnpm was not found on PATH. Run 'corepack enable' once in this terminal, then retry."
+}
 
 if (-not (Test-Path -LiteralPath $signingKeyPath) -or -not (Test-Path -LiteralPath $signingPasswordPath)) {
     throw "Updater signing credentials were not found in the user .tauri directory."
@@ -55,9 +60,13 @@ try {
 
     $signature = (Get-Content -LiteralPath $signatureDestination -Raw).Trim()
     $releaseUrl = "https://github.com/isoplease/HORUS/releases/download/v$version/$($sourceInstaller.Name)"
+    $notes = "HORUS v$version"
+    if (Test-Path -LiteralPath $releaseNotesPath) {
+        $notes = (Get-Content -LiteralPath $releaseNotesPath -Raw -Encoding UTF8).Trim()
+    }
     $manifest = [ordered]@{
         version = $version
-        notes = "HORUS v$version"
+        notes = $notes
         pub_date = (Get-Date).ToUniversalTime().ToString("o")
         platforms = [ordered]@{
             "windows-x86_64" = [ordered]@{
@@ -79,6 +88,11 @@ try {
     Write-Host "Installer copied to: $destination"
     Write-Host "Updater signature copied to: $signatureDestination"
     Write-Host "Updater manifest created at: $manifestPath"
+    Write-Host ""
+    Write-Host "Upload these three files to the GitHub Release tagged v${version}:"
+    Write-Host "  $destination"
+    Write-Host "  $signatureDestination"
+    Write-Host "  $manifestPath"
 }
 finally {
     Pop-Location

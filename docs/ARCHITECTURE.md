@@ -6,12 +6,12 @@ HORUS uses a narrow Tauri boundary. Rust collects native Windows telemetry and e
 
 Native data is split by cost and cadence:
 
-- Core telemetry: CPU, per-core load, memory, GPU and network
-- Process telemetry: process activity and storage I/O
+- Core telemetry: CPU, per-core load, memory, GPU, network and physical disk throughput
+- Process telemetry: top-process CPU and memory activity
 - Capacity telemetry: mounted disk usage
 - Event telemetry: bounded, curated Windows Event Log records grouped by channel, provider and event ID
 
-Each channel has its own interval, timeout and in-flight guard. Minimized or tray-hidden windows stop polling and GPU sampling. Restoring the window starts a fresh baseline so paused time does not distort rate calculations.
+Each channel has its own interval, timeout and in-flight guard. Native queries run on Tauri's blocking thread pool, never on the window's main thread. Network totals exclude loopback, virtual, tunnel and filter-driver adapters so traffic is not double counted; disk throughput comes from the `PhysicalDisk(_Total)` performance counters, so network and device I/O never appear in the storage stream. Minimized or tray-hidden windows stop polling and GPU sampling. Restoring the window starts a fresh baseline so paused time does not distort rate calculations.
 
 ## Diagnostics model
 

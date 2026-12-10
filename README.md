@@ -23,8 +23,8 @@ HORUS is a real-time Windows telemetry and diagnostics dashboard built with Taur
 
 | Channel | Interval |
 | --- | ---: |
-| CPU, RAM, GPU and network | 1 second |
-| Processes and storage I/O | 2 seconds |
+| CPU, RAM, GPU, network and physical disk I/O | 1 second |
+| Top processes | 2 seconds |
 | Disk capacity | 15 seconds |
 | Windows Event Log | 60 seconds |
 
@@ -40,6 +40,7 @@ Requirements:
 - Microsoft WebView2 Runtime
 
 ```powershell
+corepack enable   # once per machine, puts pnpm on PATH
 pnpm install
 pnpm run desktop:dev
 ```
@@ -66,7 +67,13 @@ The packaging script creates a versioned NSIS installer in `installer/`. Officia
 - `HORUS_<version>_x64-setup.exe.sig`
 - `latest.json`
 
-Updater signing credentials stay outside the repository in the Windows user's `.tauri` directory. Official files are published together in a GitHub Release tagged `v<version>`.
+Updater signing credentials stay outside the repository in the Windows user's `.tauri` directory. To create a new key pair (only if the old key is lost), run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-signing-key.ps1
+```
+
+It stores the key and a DPAPI-protected password in `%USERPROFILE%\.tauri` and writes the public key to `tauri.conf.json`. Back up the `.key` file and its password outside the PC; installs signed with an earlier key must be updated manually once. Official files are published together in a GitHub Release tagged `v<version>`.
 
 ## Desktop behavior
 
@@ -77,6 +84,7 @@ Closing the window hides HORUS in the system tray. Double-click the tray icon or
 - `ui/` — React interface, charts and persisted UI preferences
 - `src-tauri/` — Rust telemetry, Windows integration and desktop shell
 - `scripts/` — Windows packaging and asset utilities
-- `installer/` — current local NSIS installer and updater manifest
+- `installer/` — local NSIS installer, signature and updater manifest (build output, not tracked in git)
+- `docs/release-notes/` — per-version release notes, embedded in `latest.json` by the packaging script
 - `src/Horus.App/` — preserved Avalonia prototype
 - `tests/Horus.App.Tests/` — tests for the preserved prototype

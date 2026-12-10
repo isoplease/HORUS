@@ -10,3 +10,5 @@ node_modules/
 dist/
 src-tauri/target/
 *.log
+# Local build output; release files are uploaded to GitHub Releases instead.
+installer/

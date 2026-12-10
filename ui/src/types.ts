@@ -3,8 +3,6 @@ export interface ProcessSample {
   name: string;
   cpuPercent: number;
   memoryBytes: number;
-  diskReadBytes: number;
-  diskWriteBytes: number;
 }
 
 export interface DiskSample {
@@ -16,7 +14,6 @@ export interface DiskSample {
 
 export type EventSeverity = 'critical' | 'error' | 'warning';
 export type EventCategory = 'hardware' | 'os' | 'app';
-export type EventFilter = 'all' | 'critical' | EventCategory;
 
 export interface WindowsEventRecord {
   id: string;
@@ -50,12 +47,13 @@ export interface CoreSnapshot {
   usedSwapBytes: number;
   receivedBytes: number;
   transmittedBytes: number;
+  /** Physical disk throughput (bytes per second), from PhysicalDisk(_Total) counters. */
+  diskReadBytesPerSec: number;
+  diskWriteBytesPerSec: number;
 }
 
 export interface ProcessSnapshot {
   timestampMs: number;
-  diskReadBytes: number;
-  diskWriteBytes: number;
   processCount: number;
   topProcesses: ProcessSample[];
 }
@@ -71,6 +69,8 @@ export interface ThemeSettings {
   background: string;
   backgroundTransparency: number;
   card: string;
+  /** Window and panel border color. */
+  line: string;
   heading: string;
   info: string;
   accent: string;
