@@ -10,8 +10,9 @@ import { AlertsPanel, CpuCard, DiskCard, GpuCard, MemoryCard, NetworkCard, Proce
 import { formatBytes, formatRate, loadJson, percent } from './format';
 import { DEFAULT_THEME, POLL_INTERVALS, QUERY_DESCRIPTIONS, QUERY_LABELS, QUERY_TIMEOUTS, TIMELINE_SERIES, type AlertFilter, type EventTooltip, type IncidentItem, type IncidentLevel, type QueryIssue, type QueryKey, type TelemetryPoint, type TimelineRange, type TimelineSeries, type UpdatePhase } from './model';
 import { SettingsPanel, WindowControlIcon } from './panels';
-import { getCoreSnapshot, getDiskSnapshot, getProcessSnapshot, getWindowsEvents, isTauriRuntime, setMonitoringActive as setNativeMonitoringActive } from './telemetry';
-import type { CoreSnapshot, DiskSnapshot, ProcessSnapshot, SystemSnapshot, ThemeSettings, WindowsEventRecord } from './types';
+import { getCoreSnapshot, getDiskSnapshot, getHardwareDetails, getProcessSnapshot, getWindowsEvents, isTauriRuntime, setMonitoringActive as setNativeMonitoringActive } from './telemetry';
+import type { CoreSnapshot, DiskSnapshot, HardwareDetails, ProcessSnapshot, SystemSnapshot, ThemeSettings, WindowsEventRecord } from './types';
+import { detectAnomalies } from './incidents';
 import { usePolledQuery } from './usePolledQuery';
 
 const THEME_KEY = 'horus-theme-v1';
@@ -69,12 +70,16 @@ function App() {
   const queryIssuesRef = useRef<Partial<Record<QueryKey, QueryIssue>>>({});
   const previousCoreSample = useRef<CoreSnapshot | null>(null);
   const networkRateRef = useRef(0);
+  const [hardwareDetails, setHardwareDetails] = useState<HardwareDetails | null>(null);
+  /** Consecutive-sample counters used by detectAnomalies for sustained saturations. */
+  const sustainedRef = useRef<Record<string, number>>({});
+  const queryIssueSince = useRef<Partial<Record<QueryKey, number>>>({});
   const seenCriticalEvents = useRef(new Set<string>());
   const criticalEventsInitialized = useRef(false);
   const previousPulseState = useRef<string | null>(null);
   const monitoringActive = windowMonitoringActive && !manualPause;
 
-  const pushIncident = useCallback((level: IncidentLevel, code: string, message: string, fingerprint = `${code}:${message}`, cooldownMs = 30_000) => {
+  const pushIncident = useCallback((level: IncidentLevel, code: string, message: string, fingerprint = `${code}:${message}`, cooldownMs = 30_000, details?: string[]) => {
     const now = Date.now();
     const previous = incidentCooldowns.current.get(fingerprint) ?? 0;
     if (now - previous < cooldownMs) return;
@@ -83,7 +88,7 @@ function App() {
       const oldest = [...incidentCooldowns.current.entries()].sort((left, right) => left[1] - right[1]).slice(0, 20);
       oldest.forEach(([key]) => incidentCooldowns.current.delete(key));
     }
-    const incident: IncidentItem = { id: ++incidentCounter.current, timestampMs: now, level, code, message };
+    const incident: IncidentItem = { id: ++incidentCounter.current, timestampMs: now, level, code, message, details };
     setIncidents((current) => [incident, ...current].slice(0, 24));
   }, []);
 
@@ -91,7 +96,8 @@ function App() {
     if (queryIssuesRef.current[key] === issue) return;
     queryIssuesRef.current = { ...queryIssuesRef.current, [key]: issue };
     setQueryIssues(queryIssuesRef.current);
-    pushIncident('critical', `${QUERY_LABELS[key]} ${issue}`, `${QUERY_DESCRIPTIONS[key]} ${issue === 'TIMEOUT' ? 'exceeded its response window' : 'failed'}.`, `query-${key}-${issue}`, 0);
+    queryIssueSince.current[key] ??= Date.now();
+    pushIncident('critical', `${QUERY_LABELS[key]} ${issue}`, `${QUERY_DESCRIPTIONS[key]} ${issue === 'TIMEOUT' ? 'has not answered within its response window' : 'failed'}.`, `query-${key}-${issue}`, 0, [`LIMIT ${QUERY_TIMEOUTS[key] / 1_000}s`, `POLLS EVERY ${POLL_INTERVALS[key] / 1_000}s`]);
   }, [pushIncident]);
 
   const clearQueryIssue = useCallback((key: QueryKey) => {
@@ -100,7 +106,9 @@ function App() {
     delete next[key];
     queryIssuesRef.current = next;
     setQueryIssues(next);
-    pushIncident('recovery', `${QUERY_LABELS[key]} RECOVERED`, `${QUERY_DESCRIPTIONS[key]} restored.`, `query-${key}-recovered`, 0);
+    const since = queryIssueSince.current[key];
+    delete queryIssueSince.current[key];
+    pushIncident('recovery', `${QUERY_LABELS[key]} RECOVERED`, `${QUERY_DESCRIPTIONS[key]} is answering again.`, `query-${key}-recovered`, 0, since ? [`DOWN FOR ${Math.max(1, Math.round((Date.now() - since) / 1_000))}s`] : undefined);
   }, [pushIncident]);
 
   const snapshot = useMemo<SystemSnapshot | null>(() => coreSnapshot ? {
@@ -220,6 +228,18 @@ function App() {
     }
     void setNativeMonitoringActive(monitoringActive).catch((error) => console.error('Monitoring state could not be updated:', error));
   }, [monitoringActive]);
+  // Static hardware facts are read once, the first time the dashboard is shown.
+  useEffect(() => {
+    if (!monitoringActive || hardwareDetails) return;
+    if (DEMO_MODE) {
+      setHardwareDetails({ cpuBaseMhz: 3800, gpuDriverVersion: '32.0.15.6614', gpuFeatureLevel: 'DX12 (FL 12.2)', memorySlotsUsed: 2, memorySlotsTotal: 4, memoryType: 'DDR5', memorySpeedMts: 6000, drives: [{ letter: 'C', mediaType: 'SSD', busType: 'NVMe' }, { letter: 'D', mediaType: 'HDD', busType: 'SATA' }] });
+      return;
+    }
+    let cancelled = false;
+    getHardwareDetails().then((details) => { if (!cancelled && details) setHardwareDetails(details); }).catch((error) => console.error('Hardware details could not be read:', error));
+    return () => { cancelled = true; };
+  }, [hardwareDetails, monitoringActive]);
+
   const pollingEnabled = monitoringActive && !DEMO_MODE;
   usePolledQuery({
     enabled: pollingEnabled,
@@ -239,29 +259,17 @@ function App() {
           coreNeedsWarmup.current = false;
         } else {
           const previous = previousCoreSample.current;
-          const memory = percent(next.usedMemoryBytes, next.totalMemoryBytes);
-          if (next.cpuPercent >= 95) pushIncident('warning', 'CPU SATURATION', `Processor load reached ${next.cpuPercent.toFixed(0)}%.`, 'anomaly-cpu-high', 60_000);
-          if (memory >= 92) pushIncident('critical', 'MEMORY PRESSURE', `RAM utilization reached ${memory.toFixed(0)}%.`, 'anomaly-memory-high', 60_000);
-          if (next.gpuPercent >= 95) pushIncident('warning', 'GPU SATURATION', `Graphics load reached ${next.gpuPercent.toFixed(0)}%.`, 'anomaly-gpu-high', 60_000);
+          let network: { received: number; transmitted: number; previousTotal: number; peak: number } | null = null;
           if (previous) {
             const elapsedSeconds = Math.max(0.25, (next.timestampMs - previous.timestampMs) / 1_000);
             const received = next.receivedBytes / elapsedSeconds;
             const transmitted = next.transmittedBytes / elapsedSeconds;
             setNetworkRates((current) => ({ received, transmitted, peak: Math.max(current.peak, received, transmitted) }));
-            const previousMemory = percent(previous.usedMemoryBytes, previous.totalMemoryBytes);
-            const deviations = [
-              { label: 'CPU', value: next.cpuPercent, change: next.cpuPercent - previous.cpuPercent },
-              { label: 'RAM', value: memory, change: memory - previousMemory },
-              { label: 'GPU', value: next.gpuPercent, change: next.gpuPercent - previous.gpuPercent },
-            ];
-            deviations.forEach((deviation) => {
-              if (deviation.value >= 70 && deviation.change >= 30) pushIncident('warning', `${deviation.label} DEVIATION`, `Load jumped ${deviation.change.toFixed(0)} points to ${deviation.value.toFixed(0)}%.`, `anomaly-${deviation.label.toLowerCase()}-jump`, 45_000);
-            });
-            const network = received + transmitted;
-            const previousNetwork = networkRateRef.current;
-            networkRateRef.current = network;
-            if (network > 5 * 1024 * 1024 && network > Math.max(previousNetwork * 5, 1)) pushIncident('warning', 'NETWORK DEVIATION', `Traffic spiked to ${formatRate(network)}.`, 'anomaly-network-jump', 45_000);
+            network = { received, transmitted, previousTotal: networkRateRef.current, peak: networkRates.peak };
+            networkRateRef.current = received + transmitted;
           }
+          detectAnomalies({ next, previous, processes: processSnapshot?.topProcesses ?? [], disks: diskSnapshot?.disks ?? [], network, sustained: sustainedRef.current })
+            .forEach((incident) => pushIncident(incident.level, incident.code, incident.message, incident.fingerprint, incident.cooldownMs, incident.details));
           setCoreSnapshot(next);
           setCoreReady(true);
           const elapsed = previous ? Math.max(0.25, (next.timestampMs - previous.timestampMs) / 1_000) : 1;
@@ -449,10 +457,10 @@ function App() {
     <main className="deck">
       <StatusStrip snapshot={snapshot} operatingSystem={snapshot?.operatingSystem ?? telemetryError ?? 'Awaiting native runtime'} pulseState={pulseState} pulseDetail={pulseDetail} telemetryOnline={telemetryOnline} manualPause={manualPause} onTogglePause={() => setManualPause((paused) => !paused)} specsVisible={hostSpecsVisible} onToggleSpecs={() => setHostSpecsVisible((visible) => !visible)} />
       <div className="deck-metrics">
-        <CpuCard snapshot={snapshot} />
-        <GpuCard snapshot={snapshot} />
-        <MemoryCard snapshot={snapshot} memoryPercent={memoryPercent} />
-        <DiskCard snapshot={snapshot} disks={sortedDisks} />
+        <CpuCard snapshot={snapshot} details={hardwareDetails} />
+        <GpuCard snapshot={snapshot} details={hardwareDetails} />
+        <MemoryCard snapshot={snapshot} memoryPercent={memoryPercent} details={hardwareDetails} />
+        <DiskCard snapshot={snapshot} disks={sortedDisks} details={hardwareDetails} />
         <NetworkCard snapshot={snapshot} rates={networkRates} />
       </div>
       <TelemetryTimeline samples={timeline} range={timelineRange} setRange={setTimelineRange} enabled={timelineSeries} toggleSeries={(series) => setTimelineSeries((current) => ({ ...current, [series]: !current[series] }))} setAllSeries={(visible) => setTimelineSeries(Object.fromEntries(TIMELINE_SERIES.map((series) => [series.id, visible])) as Record<TimelineSeries, boolean>)} fault={Boolean(queryIssues.core)} time={clockTime} />

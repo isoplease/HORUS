@@ -12,26 +12,42 @@ if (-not (Get-Command pnpm -ErrorAction SilentlyContinue)) {
     throw "pnpm was not found on PATH. Run 'corepack enable' once in this terminal, then retry."
 }
 
-if (-not (Test-Path -LiteralPath $signingKeyPath) -or -not (Test-Path -LiteralPath $signingPasswordPath)) {
-    throw "Updater signing credentials were not found in the user .tauri directory."
+if (-not (Test-Path -LiteralPath $signingKeyPath)) {
+    throw "Updater signing key was not found at $signingKeyPath. Copy it from your backup, or run scripts/setup-signing-key.ps1 only if the key is lost."
 }
 
-$encryptedPasswordHex = (Get-Content -LiteralPath $signingPasswordPath -Raw).Trim()
-$encryptedPasswordBytes = [byte[]]::new($encryptedPasswordHex.Length / 2)
-for ($index = 0; $index -lt $encryptedPasswordHex.Length; $index += 2) {
-    $encryptedPasswordBytes[$index / 2] = [Convert]::ToByte($encryptedPasswordHex.Substring($index, 2), 16)
+# The .password file is DPAPI-protected for the Windows user that created it. On another
+# PC (or if it is missing) ask for the password instead of failing.
+$signingPassword = $null
+if (Test-Path -LiteralPath $signingPasswordPath) {
+    try {
+        $encryptedPasswordHex = (Get-Content -LiteralPath $signingPasswordPath -Raw).Trim()
+        $encryptedPasswordBytes = [byte[]]::new($encryptedPasswordHex.Length / 2)
+        for ($index = 0; $index -lt $encryptedPasswordHex.Length; $index += 2) {
+            $encryptedPasswordBytes[$index / 2] = [Convert]::ToByte($encryptedPasswordHex.Substring($index, 2), 16)
+        }
+        Add-Type -AssemblyName System.Security
+        $passwordBytes = [Security.Cryptography.ProtectedData]::Unprotect(
+            $encryptedPasswordBytes,
+            $null,
+            [Security.Cryptography.DataProtectionScope]::CurrentUser
+        )
+        $signingPassword = [Text.Encoding]::Unicode.GetString($passwordBytes)
+        $passwordBytes = $null
+    }
+    catch {
+        Write-Host "The stored signing password cannot be opened by this Windows user."
+    }
 }
-Add-Type -AssemblyName System.Security
-$passwordBytes = [Security.Cryptography.ProtectedData]::Unprotect(
-    $encryptedPasswordBytes,
-    $null,
-    [Security.Cryptography.DataProtectionScope]::CurrentUser
-)
-$signingPassword = [Text.Encoding]::Unicode.GetString($passwordBytes)
+if (-not $signingPassword) {
+    $securePassword = Read-Host "Updater signing key password" -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePassword)
+    try { $signingPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}
 $env:TAURI_SIGNING_PRIVATE_KEY = $signingKeyPath
 $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $signingPassword
 $signingPassword = $null
-$passwordBytes = $null
 
 Push-Location $projectRoot
 try {

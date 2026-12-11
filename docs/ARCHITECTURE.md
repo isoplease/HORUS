@@ -10,12 +10,14 @@ Native data is split by cost and cadence:
 - Process telemetry: top-process CPU and memory activity
 - Capacity telemetry: mounted disk usage
 - Event telemetry: bounded, curated Windows Event Log records grouped by channel, provider and event ID
+- Hardware details: GPU driver version and Direct3D 12 feature level, CPU base speed, memory slots/type/speed and drive media/bus type. Read once per run on a background thread, the first time the dashboard is shown
+- Network identity: local and public IPv4 address. Read only when the user reveals them; the public address needs one HTTPS request to api.ipify.org
 
 Each channel has its own interval, timeout and in-flight guard. Native queries run on Tauri's blocking thread pool, never on the window's main thread. Network totals exclude loopback, virtual, tunnel and filter-driver adapters so traffic is not double counted; disk throughput comes from the `PhysicalDisk(_Total)` performance counters, so network and device I/O never appear in the storage stream. Minimized or tray-hidden windows stop polling and GPU sampling. Restoring the window starts a fresh baseline so paused time does not distort rate calculations.
 
 ## Diagnostics model
 
-Query failures, timeouts, recoveries, telemetry deviations and critical Windows events become short Incident Stream records. Source-specific incidents reuse the CPU, RAM, GPU and network colors from the timeline; system-wide severity states retain their nominal, warning and critical colors.
+Query failures, timeouts, recoveries, telemetry deviations and critical Windows events become live incidents in the Alerts panel (`ui/src/incidents.ts`). Each incident carries a one-line message and short context chips: before/after values, the busiest processes, thread spread, VRAM, swap or free space. Saturations are reported only after they last a few seconds; sudden jumps are reported immediately. Source-specific incidents reuse the CPU, RAM, GPU, disk and network colors from the timeline; system-wide severity states retain their nominal, warning and critical colors.
 
 ## Interface model
 

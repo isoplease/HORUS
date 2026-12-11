@@ -9,7 +9,7 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -358,6 +358,269 @@ fn collect_disk_snapshot(state: &TelemetryState) -> Result<DiskSnapshot, String>
 #[tauri::command]
 async fn get_disk_snapshot(app: tauri::AppHandle) -> Result<DiskSnapshot, String> {
     run_telemetry_job(app, collect_disk_snapshot).await
+}
+
+/// Hardware facts that do not change while HORUS runs. Collected once, on first request,
+/// on a background thread.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HardwareDetails {
+    /// Processor base clock in MHz (Task Manager's "Base speed").
+    cpu_base_mhz: Option<u32>,
+    gpu_driver_version: Option<String>,
+    /// e.g. "DX12 (FL 12.1)"
+    gpu_feature_level: Option<String>,
+    memory_slots_used: Option<u32>,
+    memory_slots_total: Option<u32>,
+    /// e.g. "DDR5"
+    memory_type: Option<String>,
+    memory_speed_mts: Option<u32>,
+    drives: Vec<DriveDetails>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DriveDetails {
+    /// Drive letter only, e.g. "C".
+    letter: String,
+    /// "SSD" or "HDD" when Windows knows it.
+    media_type: Option<String>,
+    /// "NVMe", "SATA", "USB", ...
+    bus_type: Option<String>,
+}
+
+/// Local and public IPv4 address, read only when the user reveals them.
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetworkIdentity {
+    local_ip: Option<String>,
+    public_ip: Option<String>,
+}
+
+static HARDWARE_DETAILS: OnceLock<HardwareDetails> = OnceLock::new();
+
+fn memory_type_name(smbios_type: u64) -> Option<&'static str> {
+    match smbios_type {
+        20 => Some("DDR"),
+        21 => Some("DDR2"),
+        24 => Some("DDR3"),
+        26 => Some("DDR4"),
+        27 => Some("LPDDR"),
+        28 => Some("LPDDR2"),
+        29 => Some("LPDDR3"),
+        30 => Some("LPDDR4"),
+        34 => Some("DDR5"),
+        35 => Some("LPDDR5"),
+        _ => None,
+    }
+}
+
+/// D3D_FEATURE_LEVEL values encode major/minor in nibbles (0xc100 = 12.1).
+fn format_feature_level(level: i32) -> String {
+    format!("DX12 (FL {}.{})", (level >> 12) & 0xf, (level >> 8) & 0xf)
+}
+
+fn json_text(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && *text != "Unspecified")
+        .map(str::to_string)
+}
+
+fn json_count(value: &serde_json::Value, key: &str) -> Option<u32> {
+    value
+        .get(key)?
+        .as_u64()
+        .filter(|count| *count > 0)
+        .and_then(|count| u32::try_from(count).ok())
+}
+
+/// Parses the JSON written by the hardware PowerShell probe. Missing or odd fields
+/// simply stay `None`, so one failing query never hides the others.
+fn parse_hardware_details(json: &str) -> HardwareDetails {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        return HardwareDetails::default();
+    };
+    let drives = match value.get("drives") {
+        Some(serde_json::Value::Array(items)) => items.iter().collect::<Vec<_>>(),
+        Some(item @ serde_json::Value::Object(_)) => vec![item],
+        _ => Vec::new(),
+    };
+    HardwareDetails {
+        cpu_base_mhz: json_count(&value, "cpuBaseMhz"),
+        gpu_driver_version: json_text(&value, "driver"),
+        gpu_feature_level: None,
+        memory_slots_used: json_count(&value, "slotsUsed"),
+        memory_slots_total: json_count(&value, "slotsTotal"),
+        memory_type: value
+            .get("memoryType")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(memory_type_name)
+            .map(str::to_string),
+        memory_speed_mts: json_count(&value, "speed"),
+        drives: drives
+            .into_iter()
+            .filter_map(|drive| {
+                let letter = json_text(drive, "letter")?;
+                Some(DriveDetails {
+                    letter: letter.trim_end_matches([':', '\\']).to_uppercase(),
+                    media_type: json_text(drive, "media"),
+                    bus_type: json_text(drive, "bus"),
+                })
+            })
+            .collect(),
+    }
+}
+
+fn parse_network_identity(json: &str) -> NetworkIdentity {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json.trim()) else {
+        return NetworkIdentity::default();
+    };
+    let address = |key: &str| {
+        json_text(&value, key).filter(|text| text.parse::<std::net::IpAddr>().is_ok())
+    };
+    NetworkIdentity {
+        local_ip: address("local"),
+        public_ip: address("public"),
+    }
+}
+
+#[cfg(windows)]
+fn run_powershell(script: &str) -> Option<String> {
+    let system_root = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+    let executable = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let mut command = Command::new(executable);
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(windows)]
+const HARDWARE_PROBE: &str = r#"$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $r=[ordered]@{}
+try { $gpu=Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop | ForEach-Object { $p=Get-ItemProperty -LiteralPath $_.PSPath -ErrorAction SilentlyContinue; $m=$p.PSObject.Properties['HardwareInformation.qwMemorySize']; if($p.DriverDesc){ [PSCustomObject]@{Version=[string]$p.DriverVersion; Memory=if($m){[uint64]$m.Value}else{[uint64]0}} } } | Sort-Object Memory -Descending | Select-Object -First 1; $r.driver=$gpu.Version } catch {}
+try { $r.cpuBaseMhz=[int](Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).MaxClockSpeed } catch {}
+try { $mods=@(Get-CimInstance Win32_PhysicalMemory -ErrorAction Stop); $r.slotsUsed=$mods.Count; $r.memoryType=[int]($mods | Select-Object -First 1).SMBIOSMemoryType; $r.speed=[int](($mods | Measure-Object ConfiguredClockSpeed -Maximum).Maximum); $r.slotsTotal=[int]((Get-CimInstance Win32_PhysicalMemoryArray -ErrorAction Stop | Where-Object Use -eq 3 | Measure-Object MemoryDevices -Sum).Sum) } catch {}
+try { $disks=@{}; Get-PhysicalDisk -ErrorAction Stop | ForEach-Object { $disks[[string]$_.DeviceId]=$_ }; $r.drives=@(Get-Partition -ErrorAction Stop | Where-Object { [string]$_.DriveLetter -match '^[A-Za-z]$' } | ForEach-Object { $d=$disks[[string]$_.DiskNumber]; [ordered]@{ letter=[string]$_.DriveLetter; media=[string]$d.MediaType; bus=[string]$d.BusType } }) } catch {}
+$r | ConvertTo-Json -Compress -Depth 4"#;
+
+#[cfg(windows)]
+const NETWORK_PROBE: &str = r#"$OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $r=[ordered]@{}
+try { $c=Get-NetIPConfiguration -ErrorAction Stop | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1; $r.local=[string](@($c.IPv4Address)[0].IPAddress) } catch {}
+try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $r.public=([string](Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 6 -UseBasicParsing)).Trim() } catch {}
+$r | ConvertTo-Json -Compress"#;
+
+/// Highest Direct3D 12 feature level of the hardware adapter with the most dedicated
+/// memory (the same GPU HORUS names in the dashboard).
+#[cfg(windows)]
+fn query_gpu_feature_level() -> Option<String> {
+    use windows::Win32::Graphics::{
+        Direct3D::{
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_2,
+        },
+        Direct3D12::{
+            D3D12CreateDevice, ID3D12Device, D3D12_FEATURE_DATA_FEATURE_LEVELS,
+            D3D12_FEATURE_FEATURE_LEVELS,
+        },
+        Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE},
+    };
+
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<(IDXGIAdapter1, usize)> = None;
+        let mut index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(index) {
+            index += 1;
+            let Ok(description) = adapter.GetDesc1() else {
+                continue;
+            };
+            if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, memory)| description.DedicatedVideoMemory > *memory)
+            {
+                best = Some((adapter, description.DedicatedVideoMemory));
+            }
+        }
+        let (adapter, _) = best?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        let device = device?;
+        let requested = [
+            D3D_FEATURE_LEVEL_12_2,
+            D3D_FEATURE_LEVEL_12_1,
+            D3D_FEATURE_LEVEL_12_0,
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+        ];
+        let mut levels = D3D12_FEATURE_DATA_FEATURE_LEVELS {
+            NumFeatureLevels: requested.len() as u32,
+            pFeatureLevelsRequested: requested.as_ptr(),
+            MaxSupportedFeatureLevel: D3D_FEATURE_LEVEL_11_0,
+        };
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_FEATURE_LEVELS,
+                (&mut levels as *mut D3D12_FEATURE_DATA_FEATURE_LEVELS).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FEATURE_LEVELS>() as u32,
+            )
+            .ok()?;
+        Some(format_feature_level(levels.MaxSupportedFeatureLevel.0))
+    }
+}
+
+#[cfg(windows)]
+fn collect_hardware_details() -> HardwareDetails {
+    let mut details = run_powershell(HARDWARE_PROBE)
+        .map(|output| parse_hardware_details(&output))
+        .unwrap_or_default();
+    details.gpu_feature_level = query_gpu_feature_level();
+    details
+}
+
+#[cfg(not(windows))]
+fn collect_hardware_details() -> HardwareDetails {
+    HardwareDetails::default()
+}
+
+#[cfg(windows)]
+fn query_network_identity() -> NetworkIdentity {
+    run_powershell(NETWORK_PROBE)
+        .map(|output| parse_network_identity(&output))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn query_network_identity() -> NetworkIdentity {
+    NetworkIdentity::default()
+}
+
+#[tauri::command]
+async fn get_hardware_details() -> Result<HardwareDetails, String> {
+    tauri::async_runtime::spawn_blocking(|| HARDWARE_DETAILS.get_or_init(collect_hardware_details).clone())
+        .await
+        .map_err(|error| format!("Hardware probe failed: {error}"))
+}
+
+/// Reads the addresses on demand only: the public address needs one HTTPS request
+/// to api.ipify.org, which is sent only when the user reveals the addresses.
+#[tauri::command]
+async fn get_network_identity() -> Result<NetworkIdentity, String> {
+    tauri::async_runtime::spawn_blocking(query_network_identity)
+        .await
+        .map_err(|error| format!("Network identity probe failed: {error}"))
 }
 
 fn parse_gpu_info(value: &str) -> Option<(String, u64)> {
@@ -882,6 +1145,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_hardware_probe_output() {
+        let details = parse_hardware_details(
+            r#"{"cpuBaseMhz":3801,"driver":"32.0.101.7077","slotsUsed":1,"memoryType":34,"speed":5600,"slotsTotal":2,"drives":[{"letter":"C","media":"SSD","bus":"NVMe"},{"letter":"D","media":"Unspecified","bus":"USB"}]}"#,
+        );
+        assert_eq!(details.cpu_base_mhz, Some(3801));
+        assert_eq!(details.gpu_driver_version.as_deref(), Some("32.0.101.7077"));
+        assert_eq!(details.memory_slots_used, Some(1));
+        assert_eq!(details.memory_slots_total, Some(2));
+        assert_eq!(details.memory_type.as_deref(), Some("DDR5"));
+        assert_eq!(details.memory_speed_mts, Some(5600));
+        assert_eq!(details.drives.len(), 2);
+        assert_eq!(details.drives[0].bus_type.as_deref(), Some("NVMe"));
+        assert_eq!(details.drives[1].media_type, None);
+        // A single drive may be serialized as an object instead of an array.
+        let single = parse_hardware_details(r#"{"drives":{"letter":"C","media":"HDD","bus":"SATA"}}"#);
+        assert_eq!(single.drives.len(), 1);
+        assert!(parse_hardware_details("not json").drives.is_empty());
+    }
+
+    #[test]
+    fn formats_feature_levels_and_ip_addresses() {
+        assert_eq!(format_feature_level(0xc100), "DX12 (FL 12.1)");
+        assert_eq!(format_feature_level(0xc200), "DX12 (FL 12.2)");
+        let identity = parse_network_identity(r#"{"local":"192.168.1.24","public":"<html>"}"#);
+        assert_eq!(identity.local_ip.as_deref(), Some("192.168.1.24"));
+        assert_eq!(identity.public_ip, None);
+    }
+
+    #[test]
     fn excludes_virtual_and_filter_network_interfaces() {
         for counted in ["Ethernet", "Ethernet 2", "Wi-Fi", "Wi-Fi 2"] {
             assert!(is_counted_network_interface(counted), "{counted} should be counted");
@@ -1099,6 +1391,8 @@ fn main() {
             get_process_snapshot,
             get_disk_snapshot,
             get_windows_events,
+            get_hardware_details,
+            get_network_identity,
             set_monitoring_active,
             set_window_frame,
             set_compact_layout

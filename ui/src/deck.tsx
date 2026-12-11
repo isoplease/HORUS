@@ -1,8 +1,9 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { formatBytes, formatRate, formatUptime, percent } from './format';
 import { ALERT_FILTERS, type AlertFilter, type IncidentItem } from './model';
 import { EmptyState, EyeIcon } from './panels';
-import type { DiskSample, SystemSnapshot, WindowsEventRecord } from './types';
+import { getNetworkIdentity } from './telemetry';
+import type { DiskSample, HardwareDetails, NetworkIdentity, SystemSnapshot, WindowsEventRecord } from './types';
 
 /** Shared frame for every dashboard panel: a title row and the panel body. */
 export function DeckPanel({ className = '', title, meta, children }: { className?: string; title: string; meta?: ReactNode; children: ReactNode }) {
@@ -46,16 +47,16 @@ export function StatusStrip({ snapshot, operatingSystem, pulseState, pulseDetail
       <button className="specs-visibility" onClick={onToggleSpecs} title={specsVisible ? 'Hide system specs' : 'Show system specs'} aria-label={specsVisible ? 'Hide system specs' : 'Show system specs'}><EyeIcon crossed={!specsVisible} /></button>
       <p title={specsVisible ? specs : undefined}>{specsVisible ? specs : 'System specs hidden'}</p>
     </div>
-    <div className="deck-status-item align-end"><span>UPTIME</span><strong>{snapshot ? formatUptime(snapshot.uptimeSeconds) : '—'}</strong><small>{snapshot?.processCount ?? 0} processes</small></div>
+    <div className="deck-status-item align-end"><span>UPTIME</span><strong>{snapshot ? formatUptime(snapshot.uptimeSeconds) : '—'}</strong></div>
   </section>;
 }
 
-export function CpuCard({ snapshot }: { snapshot: SystemSnapshot | null }) {
+export function CpuCard({ snapshot, details }: { snapshot: SystemSnapshot | null; details: HardwareDetails | null }) {
   const cores = snapshot?.perCpuPercent ?? [];
   const columns = cores.length <= 8 ? Math.max(1, cores.length) : cores.length <= 16 ? 8 : 16;
   return <DeckPanel className="metric-card series-cpu cpu-card" title="CPU" meta={`${snapshot?.logicalCpuCount ?? 0} THREADS`}>
     <div className="cpu-card-body">
-      <div className="metric-value"><strong>{snapshot ? `${snapshot.cpuPercent.toFixed(0)}%` : '—'}</strong><small>total load</small></div>
+      <div className="metric-value"><strong>{snapshot ? `${snapshot.cpuPercent.toFixed(0)}%` : '—'}</strong><small>total load</small><span className="cpu-processes">{snapshot?.processCount ?? 0} processes</span><span className="cpu-base" title="Processor base speed">{details?.cpuBaseMhz ? `BASE ${(details.cpuBaseMhz / 1000).toFixed(2)} GHz` : 'BASE —'}</span></div>
       <div className="core-grid" style={{ '--core-columns': columns } as CSSProperties} aria-label="Per-thread load">
         {cores.map((value, index) => <i key={index} title={`Thread ${index + 1}: ${value.toFixed(0)}%`} style={{ '--core-load': `${value}%` } as CSSProperties} />)}
       </div>
@@ -63,37 +64,80 @@ export function CpuCard({ snapshot }: { snapshot: SystemSnapshot | null }) {
   </DeckPanel>;
 }
 
-export function GpuCard({ snapshot }: { snapshot: SystemSnapshot | null }) {
+export function GpuCard({ snapshot, details }: { snapshot: SystemSnapshot | null; details: HardwareDetails | null }) {
   const total = snapshot?.gpuMemoryBytes ?? 0;
   const used = snapshot?.gpuMemoryUsedBytes ?? 0;
   return <DeckPanel className="metric-card series-gpu" title="GPU" meta="LOAD">
     <div className="metric-value"><strong>{snapshot ? `${snapshot.gpuPercent.toFixed(0)}%` : '—'}</strong></div>
+    <div className="metric-detail"><span>DIRECTX</span><b>{details?.gpuFeatureLevel ?? '—'}</b></div>
+    <div className="metric-detail"><span>DRIVER</span><b>{details?.gpuDriverVersion ?? '—'}</b></div>
     <div className="metric-detail"><span>VRAM</span><b>{total ? `${formatBytes(used)} / ${formatBytes(total, 0)}` : '—'}</b></div>
     <UsageBar value={percent(used, total)} label="Dedicated GPU memory in use" />
   </DeckPanel>;
 }
 
-export function MemoryCard({ snapshot, memoryPercent }: { snapshot: SystemSnapshot | null; memoryPercent: number }) {
+function memorySlots(details: HardwareDetails | null): string {
+  if (!details) return '—';
+  const slots = details.memorySlotsUsed ? `${details.memorySlotsUsed} / ${details.memorySlotsTotal ?? '?'}` : null;
+  const kind = details.memoryType ? `${details.memoryType}${details.memorySpeedMts ? `-${details.memorySpeedMts}` : ''}` : null;
+  return [slots, kind].filter(Boolean).join(' · ') || '—';
+}
+
+export function MemoryCard({ snapshot, memoryPercent, details }: { snapshot: SystemSnapshot | null; memoryPercent: number; details: HardwareDetails | null }) {
   return <DeckPanel className="metric-card series-memory" title="RAM" meta="PRESSURE">
     <div className="metric-value"><strong>{snapshot ? `${memoryPercent.toFixed(0)}%` : '—'}</strong></div>
     <div className="metric-detail"><span>USED</span><b>{snapshot ? `${formatBytes(snapshot.usedMemoryBytes)} / ${formatBytes(snapshot.totalMemoryBytes, 0)}` : '—'}</b></div>
     <UsageBar value={memoryPercent} label="Memory in use" />
     <div className="metric-detail"><span>SWAP</span><b>{snapshot ? formatBytes(snapshot.usedSwapBytes) : '—'}</b></div>
+    <div className="metric-detail"><span>SLOTS</span><b title="Memory slots in use / total, memory type and speed (MT/s)">{memorySlots(details)}</b></div>
   </DeckPanel>;
 }
 
-export function DiskCard({ snapshot, disks }: { snapshot: SystemSnapshot | null; disks: DiskSample[] }) {
+function driveKind(details: HardwareDetails | null, mountPoint: string): string | null {
+  const letter = mountPoint.replace(/[:\\/]+$/, '').toUpperCase();
+  const drive = details?.drives.find((item) => item.letter === letter);
+  if (!drive) return null;
+  if (drive.mediaType && drive.busType) return `${drive.mediaType} (${drive.busType})`;
+  return drive.mediaType ?? drive.busType;
+}
+
+export function DiskCard({ snapshot, disks, details }: { snapshot: SystemSnapshot | null; disks: DiskSample[]; details: HardwareDetails | null }) {
   return <DeckPanel className="metric-card series-disk" title="DISK" meta="PHYSICAL I/O">
     <div className="io-pair">
       <div><span>WRITE</span><strong>{snapshot ? formatRate(snapshot.diskWriteBytesPerSec) : '—'}</strong></div>
       <div><span>READ</span><strong>{snapshot ? formatRate(snapshot.diskReadBytesPerSec) : '—'}</strong></div>
     </div>
-    <div className="drive-list">{disks.length ? disks.map((disk) => {
+    <div className={`drive-list ${disks.length > 2 ? 'is-scrollable' : ''}`}>{disks.length ? disks.map((disk) => {
       const used = percent(disk.totalBytes - disk.availableBytes, disk.totalBytes);
       const name = disk.mountPoint || disk.name;
-      return <div className="drive-row" key={`${disk.name}-${disk.mountPoint}`} title={`${name} ${formatBytes(disk.totalBytes - disk.availableBytes)} / ${formatBytes(disk.totalBytes)}`}><span>{name}</span><UsageBar value={used} label={`${name} capacity used`} /><b>{used.toFixed(0)}%</b></div>;
+      const kind = driveKind(details, name);
+      return <div className="drive-row" key={`${disk.name}-${disk.mountPoint}`} title={`${name} ${formatBytes(disk.totalBytes - disk.availableBytes)} used of ${formatBytes(disk.totalBytes)}`}>
+        <div className="drive-meta"><span>{name}</span>{kind && <em>{kind}</em>}<b>{formatBytes(disk.totalBytes)}</b></div>
+        <div className="drive-usage"><UsageBar value={used} label={`${name} capacity used`} /><b>{used.toFixed(0)}%</b></div>
+      </div>;
     }) : <span className="drive-empty">Awaiting drives</span>}</div>
   </DeckPanel>;
+}
+
+/**
+ * Local and public IP, hidden by default on every launch. Revealing them runs one
+ * lookup (the public address needs an HTTPS request); hiding them forgets the values.
+ */
+function NetworkAddresses() {
+  const [identity, setIdentity] = useState<NetworkIdentity | null>(null);
+  const [state, setState] = useState<'hidden' | 'loading' | 'shown'>('hidden');
+  const reveal = async () => {
+    if (state !== 'hidden') { setState('hidden'); setIdentity(null); return; }
+    setState('loading');
+    try { setIdentity(await getNetworkIdentity()); } catch { setIdentity(null); }
+    setState((current) => current === 'loading' ? 'shown' : current);
+  };
+  const value = (address: string | null | undefined) => state === 'hidden' ? '••••••••' : state === 'loading' ? 'resolving…' : address ?? 'unavailable';
+  return <div className={`net-addresses ${state}`}>
+    <button className="specs-visibility" onClick={() => void reveal()} title={state === 'hidden' ? 'Show IP addresses' : 'Hide IP addresses'} aria-label={state === 'hidden' ? 'Show IP addresses' : 'Hide IP addresses'}><EyeIcon crossed={state === 'hidden'} /></button>
+    <div className="metric-detail"><span>LOCAL IP</span><b>{value(identity?.localIp)}</b></div>
+    <div className="metric-detail"><span>PUBLIC IP</span><b>{value(identity?.publicIp)}</b></div>
+  </div>;
 }
 
 export function NetworkCard({ snapshot, rates }: { snapshot: SystemSnapshot | null; rates: { received: number; transmitted: number; peak: number } }) {
@@ -102,6 +146,7 @@ export function NetworkCard({ snapshot, rates }: { snapshot: SystemSnapshot | nu
       <div><span>↓ RECEIVED</span><strong>{snapshot ? formatRate(rates.received) : '—'}</strong></div>
       <div><span>↑ SENT</span><strong>{snapshot ? formatRate(rates.transmitted) : '—'}</strong></div>
     </div>
+    <NetworkAddresses />
     <div className="metric-detail"><span>◆ SESSION PEAK</span><b>{snapshot ? formatRate(rates.peak) : '—'}</b></div>
   </DeckPanel>;
 }
@@ -118,7 +163,8 @@ export function ProcessesPanel({ snapshot }: { snapshot: SystemSnapshot | null }
 function incidentSourceClass(code: string): string {
   if (/^(CPU)\b/.test(code)) return 'source-cpu';
   if (/^(RAM|MEMORY)\b/.test(code)) return 'source-memory';
-  if (/^(GPU)\b/.test(code)) return 'source-gpu';
+  if (/^(GPU|VRAM)\b/.test(code)) return 'source-gpu';
+  if (/^DISK\b/.test(code)) return 'source-disk';
   if (/^(NET|NETWORK)\b/.test(code)) return 'source-network';
   return '';
 }
@@ -160,7 +206,10 @@ export function AlertsPanel({ incidents, events, filter, onFilterChange, onShowE
             <i />
             <time>{new Date(entry.incident.timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time>
             <b>{entry.incident.code}</b>
-            <p>{entry.incident.message}</p>
+            <div className="incident-copy">
+              <p title={entry.incident.message}>{entry.incident.message}</p>
+              {entry.incident.details?.length ? <div className="incident-details">{entry.incident.details.map((detail) => <span key={detail}>{detail}</span>)}</div> : null}
+            </div>
           </article>
         : <article className={`event-row ${entry.record.kind} ${entry.record.category}`} key={entry.key} tabIndex={0} onMouseEnter={(event) => onShowEvent(event.currentTarget, entry.record)} onMouseLeave={onHideEvent} onFocus={(event) => onShowEvent(event.currentTarget, entry.record)} onBlur={onHideEvent}>
             <i />

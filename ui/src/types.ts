@@ -82,3 +82,29 @@ export interface ThemeSettings {
   radius: number;
   gap: number;
 }
+
+/** Hardware facts collected once per run (GPU driver, DirectX level, memory slots, drive types). */
+export interface HardwareDetails {
+  /** Processor base clock in MHz. */
+  cpuBaseMhz: number | null;
+  gpuDriverVersion: string | null;
+  gpuFeatureLevel: string | null;
+  memorySlotsUsed: number | null;
+  memorySlotsTotal: number | null;
+  memoryType: string | null;
+  memorySpeedMts: number | null;
+  drives: DriveDetails[];
+}
+
+export interface DriveDetails {
+  /** Drive letter only, e.g. "C". */
+  letter: string;
+  mediaType: string | null;
+  busType: string | null;
+}
+
+/** Local and public IPv4 address, fetched only when the user reveals them. */
+export interface NetworkIdentity {
+  localIp: string | null;
+  publicIp: string | null;
+}

@@ -7,15 +7,13 @@ HORUS is a real-time Windows telemetry and diagnostics dashboard built with Taur
 
 ## Highlights
 
-- CPU load with per-logical-processor activity
-- RAM, swap, GPU and storage monitoring
-- Live network receive, transmit and session peak rates
-- Multi-series telemetry timeline with spike markers
+- Five metric cards: CPU (per-thread load, base speed), GPU (load, DirectX feature level, driver, VRAM), RAM (usage, swap, slots, type and speed), disk (physical read/write throughput, drive type and capacity) and network (receive, transmit, session peak)
+- Local and public IP addresses, hidden by default and looked up only on request
+- Live timeline (30 s / 60 s / 5 min) with per-series toggles, Hide all / Show all, per-range time grid and a fixed logarithmic disk and network scale
 - Top-process CPU and memory activity
-- Curated Windows Event Log viewer with severity/category filters and repeat grouping
-- Incident Stream for timeouts, anomalies, critical events and recovery states
+- Alerts panel: explanatory live incidents (before/after values, busiest processes, thread spread, VRAM, swap, free space) together with curated Windows Event Log records, filterable by category
 - Automatic polling suspension while minimized or in the system tray
-- Host hardware summary, binary clock and persistent appearance settings
+- Host hardware summary and persistent appearance settings (headings, window lines, cards)
 - Optional frameless window with custom controls and an adjustable animated hieroglyph strip
 - Windows autostart, single-instance behavior, tray controls and signed updater support
 
