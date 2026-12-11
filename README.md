@@ -1,6 +1,5 @@
 
-<img width="1282" height="1026" alt="Screenshot_2" src="https://github.com/user-attachments/assets/67b7661f-319e-46d6-a549-83c23a806152" />
-
+<img width="1277" height="1027" alt="Screenshot_3" src="https://github.com/user-attachments/assets/524e2432-d8fb-48bd-9324-c153b45812bd" />
 
 # HORUS Command Deck
 
