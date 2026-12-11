@@ -23,7 +23,8 @@ export type IncidentLevel = 'info' | 'warning' | 'critical' | 'recovery';
 export interface EventTooltip { record: WindowsEventRecord; top: number; left: number; width: number; above: boolean; }
 /** One timeline sample. Percent series are 0-100; byte series are bytes per second. */
 export interface TelemetryPoint { timestampMs: number; cpu: number; memory: number; gpu: number; received: number; transmitted: number; diskRead: number; diskWrite: number; }
-export interface IncidentItem { id: number; timestampMs: number; level: IncidentLevel; code: string; message: string; }
+/** A live HORUS incident. `details` are short context chips shown under the message. */
+export interface IncidentItem { id: number; timestampMs: number; level: IncidentLevel; code: string; message: string; details?: string[]; }
 
 export const TIMELINE_RANGES: Array<{ value: TimelineRange; label: string }> = [{ value: 30, label: '30S' }, { value: 60, label: '60S' }, { value: 300, label: '5M' }];
 export const TIMELINE_SERIES: Array<{ id: TimelineSeries; label: string }> = [{ id: 'cpu', label: 'CPU' }, { id: 'gpu', label: 'GPU' }, { id: 'memory', label: 'RAM' }, { id: 'disk', label: 'DISK' }, { id: 'network', label: 'NET' }];

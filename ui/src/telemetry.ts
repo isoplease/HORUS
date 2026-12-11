@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { CoreSnapshot, DiskSnapshot, ProcessSnapshot, WindowsEventRecord } from './types';
+import type { CoreSnapshot, DiskSnapshot, HardwareDetails, NetworkIdentity, ProcessSnapshot, WindowsEventRecord } from './types';
 
 export function isTauriRuntime(): boolean {
   return '__TAURI_INTERNALS__' in window;
@@ -28,4 +28,14 @@ export async function getWindowsEvents(): Promise<WindowsEventRecord[]> {
 export async function setMonitoringActive(active: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   return invoke('set_monitoring_active', { active });
+}
+
+export async function getHardwareDetails(): Promise<HardwareDetails | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<HardwareDetails>('get_hardware_details');
+}
+
+export async function getNetworkIdentity(): Promise<NetworkIdentity | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<NetworkIdentity>('get_network_identity');
 }
