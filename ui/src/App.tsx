@@ -19,6 +19,7 @@ const THEME_KEY = 'horus-theme-v1';
 const FRAME_KEY = 'horus-window-frame-v1';
 const AUTOSTART_INITIALIZED_KEY = 'horus-autostart-initialized-v1';
 const COMPACT_LAYOUT_KEY = 'horus-compact-layout-v1';
+const TASKBAR_DOCK_KEY = 'horus-compact-taskbar-dock-v1';
 const HOST_SPECS_KEY = 'horus-host-specs-visible-v1';
 const SETTINGS_BLUR_KEY = 'horus-settings-backdrop-blur-v1';
 const HIEROGLYPH_MOTION_KEY = 'horus-hieroglyph-motion-v1';
@@ -42,6 +43,10 @@ function App() {
   const [theme, setTheme] = useState<ThemeSettings>(() => loadJson(THEME_KEY, DEFAULT_THEME));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [compactLayout, setCompactLayout] = useState(() => isTauriRuntime() && localStorage.getItem(COMPACT_LAYOUT_KEY) === 'true');
+  /** User preference: keep the compact bar locked onto the Windows taskbar. */
+  const [dockToTaskbar, setDockToTaskbar] = useState(() => localStorage.getItem(TASKBAR_DOCK_KEY) === 'true');
+  /** Whether the bar actually docked (false when the taskbar auto-hides or sits on a side). */
+  const [taskbarDocked, setTaskbarDocked] = useState(false);
   const [decorations, setDecorations] = useState(() => localStorage.getItem(FRAME_KEY) === 'true');
   const [settingsBlur, setSettingsBlur] = useState(() => localStorage.getItem(SETTINGS_BLUR_KEY) === 'true');
   const [hieroglyphMotion, setHieroglyphMotion] = useState(() => localStorage.getItem(HIEROGLYPH_MOTION_KEY) !== 'false');
@@ -336,7 +341,7 @@ function App() {
 
   const memoryPercent = percent(snapshot?.usedMemoryBytes, snapshot?.totalMemoryBytes);
   const sortedDisks = useMemo(() => [...(snapshot?.disks ?? [])].sort((left, right) => (left.mountPoint || left.name).localeCompare(right.mountPoint || right.name)), [snapshot?.disks]);
-  const compactWidth = 300 + sortedDisks.length * 56 + (snapshot?.gpuMemoryBytes ? 96 : 0);
+  const compactWidth = 338 + sortedDisks.length * 56 + (snapshot?.gpuMemoryBytes ? 96 : 0);
   const latestGpuSample = timeline.at(-1);
   const compactGpuPercent = latestGpuSample && latestGpuSample.timestampMs === snapshot?.timestampMs
     ? latestGpuSample.gpu
@@ -344,16 +349,25 @@ function App() {
   const toggleCompactLayout = async (compact: boolean) => {
     if (!isTauriRuntime()) return;
     try {
-      await invoke('set_compact_layout', { compact, width: compactWidth, decorations });
+      const docked = await invoke<boolean>('set_compact_layout', { compact, width: compactWidth, decorations, dockToTaskbar });
+      setTaskbarDocked(compact && docked);
       localStorage.setItem(COMPACT_LAYOUT_KEY, String(compact));
       setCompactLayout(compact);
     } catch (error) { console.error('Window layout could not be changed:', error); }
   };
   useEffect(() => {
     if (!compactLayout || !isTauriRuntime()) return;
-    void invoke('set_compact_layout', { compact: true, width: compactWidth, decorations })
+    void invoke<boolean>('set_compact_layout', { compact: true, width: compactWidth, decorations, dockToTaskbar })
+      .then((docked) => setTaskbarDocked(docked))
       .catch((error) => console.error('Compact layout width could not be updated:', error));
-  }, [compactLayout, compactWidth, decorations]);
+  }, [compactLayout, compactWidth, decorations, dockToTaskbar]);
+  const toggleTaskbarDock = () => setDockToTaskbar((current) => {
+    localStorage.setItem(TASKBAR_DOCK_KEY, String(!current));
+    return !current;
+  });
+  const dockTitle = !dockToTaskbar ? 'Lock onto the taskbar'
+    : taskbarDocked ? 'Unlock from the taskbar'
+      : 'Taskbar lock is on but unavailable here (taskbar auto-hides or sits on a side). Click to turn it off.';
   const updateLabel = updatePhase === 'available' && availableUpdate ? `UPDATE v${availableUpdate.version}`
     : updatePhase === 'downloading' ? `DOWNLOADING ${updateProgress}%`
       : updatePhase === 'installing' ? 'INSTALLING UPDATE'
@@ -440,13 +454,14 @@ function App() {
     finally { setWindowDragging(false); }
   };
 
-  if (compactLayout) return <div className="compact-layout" role="region" aria-label="HORUS system summary">
+  if (compactLayout) return <div className={`compact-layout ${taskbarDocked ? 'taskbar-docked' : ''}`} role="region" aria-label="HORUS system summary">
     <button className={`compact-move ${windowDragging ? 'is-dragging' : ''}`} onMouseDown={(event) => void handleWindowDrag(event)} aria-label="Move mini window" title="Drag to move"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5v13M1.5 8h13M8 1.5 5.5 4M8 1.5 10.5 4M8 14.5 5.5 12M8 14.5 10.5 12M1.5 8 4 5.5M1.5 8 4 10.5M14.5 8 12 5.5M14.5 8 12 10.5" /></svg></button>
     <div className="compact-metric"><span>CPU</span><strong>{snapshot ? `${snapshot.cpuPercent.toFixed(0)}%` : '—'}</strong></div>
     <div className="compact-metric gpu" title="Latest GPU sample from Telemetry Timeline"><span>GPU</span><strong>{compactGpuPercent === undefined ? '—' : `${compactGpuPercent.toFixed(0)}%`}</strong></div>
     {snapshot?.gpuMemoryBytes ? <div className="compact-metric compact-vram" title="Dedicated GPU memory in use / total capacity"><span>VRAM</span><strong>{formatBytes(snapshot.gpuMemoryUsedBytes, 1)} / {formatBytes(snapshot.gpuMemoryBytes, 1)}</strong></div> : null}
     <div className="compact-metric ram"><span>RAM</span><strong>{snapshot ? `${memoryPercent.toFixed(0)}%` : '—'}</strong></div>
     <div className="compact-disks" aria-label="Storage usage">{sortedDisks.map((disk) => <div className="compact-metric compact-disk" key={`${disk.name}-${disk.mountPoint}`} title={`${disk.mountPoint || disk.name}: ${formatBytes(disk.totalBytes - disk.availableBytes)} / ${formatBytes(disk.totalBytes)}`}><span>{disk.mountPoint || disk.name}</span><strong>{percent(disk.totalBytes - disk.availableBytes, disk.totalBytes).toFixed(0)}%</strong></div>)}</div>
+    <button className={`compact-dock ${dockToTaskbar ? 'active' : ''} ${dockToTaskbar && !taskbarDocked ? 'unavailable' : ''}`} onClick={toggleTaskbarDock} aria-pressed={dockToTaskbar} aria-label={dockTitle} title={dockTitle}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 7.5h7a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z" /><path d="M8 10.3v1.6" />{dockToTaskbar ? <path d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5" /> : <path d="M5.5 7.5V5a2.5 2.5 0 0 1 4.9-.7" />}</svg></button>
     <button className="compact-restore" onClick={() => void toggleCompactLayout(false)} aria-label="Restore HORUS window" title="Restore"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 10 5-5 5 5" /></svg></button>
   </div>;
 

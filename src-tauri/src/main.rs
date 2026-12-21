@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -114,6 +114,207 @@ fn is_counted_network_interface(name: &str) -> bool {
 }
 
 static COMPACT_LAYOUT_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Native handle of the HORUS window while it is in compact mode (0 otherwise).
+static COMPACT_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// True while the compact bar sits on top of the Windows taskbar.
+static TASKBAR_DOCKED: AtomicBool = AtomicBool::new(false);
+/// Bumped on every window move while docked; lets a pending snap notice newer moves.
+static DOCK_MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Screen rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScreenRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Where a docked compact bar of `width` goes on `taskbar`: inset by `inset` on every
+/// side, as tall as the taskbar allows, and kept inside it horizontally near `preferred_x`.
+fn docked_bar_frame(taskbar: ScreenRect, preferred_x: i32, width: i32, inset: i32) -> (i32, i32, u32) {
+    let height = ((taskbar.bottom - taskbar.top) - inset * 2).max(24);
+    let min_x = taskbar.left + inset;
+    let max_x = (taskbar.right - width - inset).max(min_x);
+    (preferred_x.clamp(min_x, max_x), taskbar.top + inset, height as u32)
+}
+
+/// The horizontal taskbar (primary or secondary) whose center lies on the given monitor.
+#[cfg(windows)]
+fn taskbar_rect_within(monitor: ScreenRect) -> Option<ScreenRect> {
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::{
+            Foundation::{HWND, RECT},
+            UI::WindowsAndMessaging::{FindWindowExW, GetWindowRect},
+        },
+    };
+
+    unsafe {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut after: Option<HWND> = None;
+            while let Ok(hwnd) = FindWindowExW(None, after, class, PCWSTR::null()) {
+                if hwnd.is_invalid() {
+                    break;
+                }
+                after = Some(hwnd);
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err() {
+                    continue;
+                }
+                let center_x = (rect.left + rect.right) / 2;
+                let center_y = (rect.top + rect.bottom) / 2;
+                let horizontal = rect.right - rect.left > rect.bottom - rect.top;
+                if horizontal
+                    && (monitor.left..monitor.right).contains(&center_x)
+                    && (monitor.top..monitor.bottom).contains(&center_y)
+                {
+                    return Some(ScreenRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Docking is skipped when the taskbar auto-hides: the bar would float over an empty edge.
+#[cfg(windows)]
+fn taskbar_auto_hides() -> bool {
+    use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, APPBARDATA};
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // ABS_AUTOHIDE = 1
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) & 1 != 0 }
+}
+
+/// Shell surfaces that open over the taskbar (Start, search, tray overflow, previews,
+/// task view). The compact bar must stay below them, so they never trigger a re-raise.
+#[cfg(windows)]
+fn is_shell_flyout(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    const FLYOUTS: [&str; 9] = [
+        "Windows.UI.Core.CoreWindow",
+        "Xaml_WindowedPopupClass",
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+        "Shell_InputSwitchTopLevelWindow",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+    ];
+    let mut buffer = [0u16; 128];
+    let length = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if length <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buffer[..length as usize]);
+    FLYOUTS.contains(&class.as_str())
+}
+
+/// Puts the compact bar back on top unless a shell flyout is in front.
+#[cfg(windows)]
+fn raise_compact_window(foreground: windows::Win32::Foundation::HWND) {
+    if !COMPACT_LAYOUT_ENABLED.load(Ordering::Acquire) || is_shell_flyout(foreground) {
+        return;
+    }
+    let raw = COMPACT_WINDOW.load(Ordering::Acquire);
+    if raw != 0 {
+        let _ = keep_compact_window_above_taskbar(raw as *mut std::ffi::c_void);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_foreground_change(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    hwnd: windows::Win32::Foundation::HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    raise_compact_window(hwnd);
+}
+
+/// Watches foreground changes system-wide (the taskbar raises itself whenever it is
+/// clicked) and re-raises the compact bar without taking focus. While docked, a slow
+/// timer also covers the taskbar coming forward on hover without a foreground change.
+#[cfg(windows)]
+fn start_taskbar_guard() {
+    std::thread::spawn(|| unsafe {
+        use windows::Win32::UI::{
+            Accessibility::SetWinEventHook,
+            WindowsAndMessaging::{
+                DispatchMessageW, GetForegroundWindow, GetMessageW, SetTimer, TranslateMessage,
+                EVENT_SYSTEM_FOREGROUND, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+                WM_TIMER,
+            },
+        };
+
+        let _hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_foreground_change),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        let _timer = SetTimer(None, 0, 1_500, None);
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            if message.message == WM_TIMER && TASKBAR_DOCKED.load(Ordering::Acquire) {
+                raise_compact_window(GetForegroundWindow());
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn left_mouse_button_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 }
+}
+
+/// After the user lets go of a docked bar, put it back onto the taskbar.
+#[cfg(windows)]
+fn snap_docked_window(window: &tauri::Window, generation: u64) {
+    let still_current = || {
+        DOCK_MOVE_GENERATION.load(Ordering::Acquire) == generation && TASKBAR_DOCKED.load(Ordering::Acquire)
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    while still_current() && left_mouse_button_down() {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    if !still_current() {
+        return;
+    }
+    let (Ok(Some(monitor)), Ok(position), Ok(size)) = (window.current_monitor(), window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let monitor_rect = ScreenRect {
+        left: monitor.position().x,
+        top: monitor.position().y,
+        right: monitor.position().x + monitor.size().width as i32,
+        bottom: monitor.position().y + monitor.size().height as i32,
+    };
+    let Some(taskbar) = taskbar_rect_within(monitor_rect) else {
+        return;
+    };
+    let inset = (3.0 * monitor.scale_factor()).round() as i32;
+    let (x, y, height) = docked_bar_frame(taskbar, position.x, size.width as i32, inset);
+    if (x, y) != (position.x, position.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+    if height != size.height {
+        let _ = window.set_size(tauri::PhysicalSize::new(size.width, height));
+    }
+}
 
 #[cfg(windows)]
 fn keep_compact_window_above_taskbar(hwnd: *mut std::ffi::c_void) -> Result<(), String> {
@@ -1145,6 +1346,18 @@ mod tests {
     }
 
     #[test]
+    fn docks_compact_bar_inside_the_taskbar() {
+        let taskbar = ScreenRect { left: 0, top: 1032, right: 1920, bottom: 1080 };
+        assert_eq!(docked_bar_frame(taskbar, 600, 500, 3), (600, 1035, 42));
+        // Dragged past either end: kept on the taskbar.
+        assert_eq!(docked_bar_frame(taskbar, -200, 500, 3), (3, 1035, 42));
+        assert_eq!(docked_bar_frame(taskbar, 1800, 500, 3), (1417, 1035, 42));
+        // Secondary monitor to the right of the primary one.
+        let secondary = ScreenRect { left: 1920, top: 1392, right: 4480, bottom: 1440 };
+        assert_eq!(docked_bar_frame(secondary, 100, 400, 3).0, 1923);
+    }
+
+    #[test]
     fn parses_hardware_probe_output() {
         let details = parse_hardware_details(
             r#"{"cpuBaseMhz":3801,"driver":"32.0.101.7077","slotsUsed":1,"memoryType":34,"speed":5600,"slotsTotal":2,"drives":[{"letter":"C","media":"SSD","bus":"NVMe"},{"letter":"D","media":"Unspecified","bus":"USB"}]}"#,
@@ -1243,7 +1456,8 @@ fn set_compact_layout(
     compact: bool,
     width: u32,
     decorations: bool,
-) -> Result<(), String> {
+    dock_to_taskbar: Option<bool>,
+) -> Result<bool, String> {
     if compact {
         let monitor = window
             .current_monitor()
@@ -1285,6 +1499,27 @@ fn set_compact_layout(
             old_position.y + (old_size.height as i32 - physical_height as i32) / 2
         }
         .clamp(monitor_position.y, (monitor_bottom - physical_height as i32).max(monitor_position.y));
+        let monitor_rect = ScreenRect {
+            left: monitor_position.x,
+            top: monitor_position.y,
+            right: monitor_right,
+            bottom: monitor_bottom,
+        };
+        #[cfg(windows)]
+        let dock = if dock_to_taskbar.unwrap_or(false) && !taskbar_auto_hides() {
+            taskbar_rect_within(monitor_rect)
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let dock: Option<ScreenRect> = {
+            let _ = (dock_to_taskbar, monitor_rect);
+            None
+        };
+        let (x, y, physical_height) = match dock {
+            Some(taskbar) => docked_bar_frame(taskbar, x, physical_width as i32, (3.0 * scale).round() as i32),
+            None => (x, y, physical_height),
+        };
         window
             .set_min_size(Some(tauri::PhysicalSize::new(
                 (300.0 * scale).round() as u32,
@@ -1304,7 +1539,11 @@ fn set_compact_layout(
             .set_always_on_top(true)
             .map_err(|error| error.to_string())?;
         #[cfg(windows)]
-        keep_compact_window_above_taskbar(window.hwnd().map_err(|error| error.to_string())?.0)?;
+        {
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
+            COMPACT_WINDOW.store(hwnd as isize, Ordering::Release);
+            keep_compact_window_above_taskbar(hwnd)?;
+        }
         window
             .set_size(tauri::PhysicalSize::new(physical_width, physical_height))
             .map_err(|error| error.to_string())?;
@@ -1312,9 +1551,13 @@ fn set_compact_layout(
             .set_position(tauri::PhysicalPosition::new(x, y))
             .map_err(|error| error.to_string())?;
         COMPACT_LAYOUT_ENABLED.store(true, Ordering::Release);
+        TASKBAR_DOCKED.store(dock.is_some(), Ordering::Release);
         window.show().map_err(|error| error.to_string())?;
+        return Ok(dock.is_some());
     } else {
         COMPACT_LAYOUT_ENABLED.store(false, Ordering::Release);
+        TASKBAR_DOCKED.store(false, Ordering::Release);
+        COMPACT_WINDOW.store(0, Ordering::Release);
         window
             .set_always_on_top(false)
             .map_err(|error| error.to_string())?;
@@ -1337,7 +1580,7 @@ fn set_compact_layout(
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn main() {
@@ -1354,6 +1597,8 @@ fn main() {
     let counters = Arc::new(CounterSamples::default());
     let monitoring_active = Arc::new(AtomicBool::new(false));
     start_counter_sampler(Arc::clone(&counters), Arc::clone(&monitoring_active));
+    #[cfg(windows)]
+    start_taskbar_guard();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
@@ -1438,6 +1683,12 @@ fn main() {
                 let active =
                     window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
                 publish_monitoring_state(window.app_handle(), active);
+            }
+            #[cfg(windows)]
+            WindowEvent::Moved(_) if TASKBAR_DOCKED.load(Ordering::Acquire) => {
+                let generation = DOCK_MOVE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+                let window = window.clone();
+                std::thread::spawn(move || snap_docked_window(&window, generation));
             }
             #[cfg(windows)]
             WindowEvent::Focused(true) if COMPACT_LAYOUT_ENABLED.load(Ordering::Acquire) => {

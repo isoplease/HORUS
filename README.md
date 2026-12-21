@@ -5,7 +5,7 @@
 
 HORUS is a real-time Windows telemetry and diagnostics dashboard built with Tauri, Rust, React and TypeScript. It is designed for an always-visible secondary display: while you render, compile or play, it shows what the PC is doing at a glance, without slowing it down.
 
-Current version: **1.0.1**
+Current version: **1.0.2**
 
 ## Dashboard
 
@@ -87,7 +87,8 @@ Requests never overlap. A stalled query is shown in the interface and in Alerts 
 ## Desktop behavior
 
 - HORUS starts **hidden in the system tray** and collects no telemetry until you open it (double-click the tray icon, or launch HORUS again). Minimizing or hiding the window pauses all polling; reopening starts a fresh baseline so paused time does not distort rates.
-- **Compact mode** (button left of CONTROL MATRIX) shows a small floating bar that starts reading immediately and reopens at the same position after a restart.
+- **Compact mode** (button left of CONTROL MATRIX) shows a small floating bar that starts reading immediately, stays above the taskbar and reopens at the same position after a restart.
+- **Taskbar lock** (padlock on the mini bar) places the bar on top of the taskbar of its own screen, sized to the taskbar height, so it uses space the taskbar already takes. Drag it along the taskbar; it snaps back when released. The lock stays off when the taskbar auto-hides or sits on a side of the screen.
 - Closing the window hides HORUS in the tray. Use **Quit** from the tray menu to exit completely.
 - Autostart with Windows is enabled on first launch and can be turned off in **CONTROL MATRIX**.
 - Single instance, persistent window placement, optional frameless window with custom controls, and an animated hieroglyph strip with adjustable speed.
@@ -182,6 +183,11 @@ The updater only accepts builds signed with the key whose public half is in `src
 - `src/Horus.App/`, `tests/Horus.App.Tests/` — the original Avalonia prototype, kept as history and not part of the build
 
 ## Version history
+
+### 1.0.2
+
+- Compact mode stays above the Windows taskbar without taking focus; shell flyouts such as Start and search still open over it.
+- Taskbar lock: the mini bar can sit on top of the taskbar (primary or secondary screen), sized to its height and snapped back after dragging.
 
 ### 1.0.1
 
