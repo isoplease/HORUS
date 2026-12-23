@@ -5,7 +5,7 @@
 
 HORUS is a real-time Windows telemetry and diagnostics dashboard built with Tauri, Rust, React and TypeScript. It is designed for an always-visible secondary display: while you render, compile or play, it shows what the PC is doing at a glance, without slowing it down.
 
-Current version: **1.0.2**
+Current version: **1.0.3**
 
 ## Dashboard
 
@@ -89,6 +89,8 @@ Requests never overlap. A stalled query is shown in the interface and in Alerts 
 - HORUS starts **hidden in the system tray** and collects no telemetry until you open it (double-click the tray icon, or launch HORUS again). Minimizing or hiding the window pauses all polling; reopening starts a fresh baseline so paused time does not distort rates.
 - **Compact mode** (button left of CONTROL MATRIX) shows a small floating bar that starts reading immediately, stays above the taskbar and reopens at the same position after a restart.
 - **Taskbar lock** (padlock on the mini bar) places the bar on top of the taskbar of its own screen, sized to the taskbar height, so it uses space the taskbar already takes. Drag it along the taskbar; it snaps back when released. The lock stays off when the taskbar auto-hides or sits on a side of the screen.
+- **Hide button** (left of the padlock) sends the mini bar to the tray in one click, for example while watching something full screen. Double-click the tray icon, or choose **Open HORUS**, to bring it back in the same place.
+- **Reset to full view** in the tray menu brings HORUS back as the full dashboard, centered and in front, from compact mode or from a position off screen.
 - Closing the window hides HORUS in the tray. Use **Quit** from the tray menu to exit completely.
 - Autostart with Windows is enabled on first launch and can be turned off in **CONTROL MATRIX**.
 - Single instance, persistent window placement, optional frameless window with custom controls, and an animated hieroglyph strip with adjustable speed.
@@ -183,6 +185,11 @@ The updater only accepts builds signed with the key whose public half is in `src
 - `src/Horus.App/`, `tests/Horus.App.Tests/` — the original Avalonia prototype, kept as history and not part of the build
 
 ## Version history
+
+### 1.0.3
+
+- Hide button on the mini bar; tray menu Reset to full view.
+- A mini bar hidden to the tray no longer reappears by itself when switching windows.
 
 ### 1.0.2
 
