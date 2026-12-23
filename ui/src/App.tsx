@@ -341,7 +341,7 @@ function App() {
 
   const memoryPercent = percent(snapshot?.usedMemoryBytes, snapshot?.totalMemoryBytes);
   const sortedDisks = useMemo(() => [...(snapshot?.disks ?? [])].sort((left, right) => (left.mountPoint || left.name).localeCompare(right.mountPoint || right.name)), [snapshot?.disks]);
-  const compactWidth = 338 + sortedDisks.length * 56 + (snapshot?.gpuMemoryBytes ? 96 : 0);
+  const compactWidth = 372 + sortedDisks.length * 56 + (snapshot?.gpuMemoryBytes ? 96 : 0);
   const latestGpuSample = timeline.at(-1);
   const compactGpuPercent = latestGpuSample && latestGpuSample.timestampMs === snapshot?.timestampMs
     ? latestGpuSample.gpu
@@ -361,6 +361,16 @@ function App() {
       .then((docked) => setTaskbarDocked(docked))
       .catch((error) => console.error('Compact layout width could not be updated:', error));
   }, [compactLayout, compactWidth, decorations, dockToTaskbar]);
+  // Tray "Reset to full view": leave compact mode and re-center the full dashboard.
+  const toggleCompactLayoutRef = useRef(toggleCompactLayout);
+  toggleCompactLayoutRef.current = toggleCompactLayout;
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen('reset-layout', () => void toggleCompactLayoutRef.current(false)).then((stop) => { if (disposed) stop(); else unlisten = stop; });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
   const toggleTaskbarDock = () => setDockToTaskbar((current) => {
     localStorage.setItem(TASKBAR_DOCK_KEY, String(!current));
     return !current;
@@ -461,6 +471,7 @@ function App() {
     {snapshot?.gpuMemoryBytes ? <div className="compact-metric compact-vram" title="Dedicated GPU memory in use / total capacity"><span>VRAM</span><strong>{formatBytes(snapshot.gpuMemoryUsedBytes, 1)} / {formatBytes(snapshot.gpuMemoryBytes, 1)}</strong></div> : null}
     <div className="compact-metric ram"><span>RAM</span><strong>{snapshot ? `${memoryPercent.toFixed(0)}%` : '—'}</strong></div>
     <div className="compact-disks" aria-label="Storage usage">{sortedDisks.map((disk) => <div className="compact-metric compact-disk" key={`${disk.name}-${disk.mountPoint}`} title={`${disk.mountPoint || disk.name}: ${formatBytes(disk.totalBytes - disk.availableBytes)} / ${formatBytes(disk.totalBytes)}`}><span>{disk.mountPoint || disk.name}</span><strong>{percent(disk.totalBytes - disk.availableBytes, disk.totalBytes).toFixed(0)}%</strong></div>)}</div>
+    <button className="compact-hide" onClick={() => void invoke('hide_to_tray').catch((error) => console.error('HORUS could not be hidden:', error))} aria-label="Hide to tray. Open HORUS from the tray icon to bring the mini bar back." title="Hide to tray (open again from the tray icon)"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.8 8s2.3-4 6.2-4 6.2 4 6.2 4-2.3 4-6.2 4-6.2-4-6.2-4Z" /><circle cx="8" cy="8" r="1.9" /><path d="m2.5 13.5 11-11" /></svg></button>
     <button className={`compact-dock ${dockToTaskbar ? 'active' : ''} ${dockToTaskbar && !taskbarDocked ? 'unavailable' : ''}`} onClick={toggleTaskbarDock} aria-pressed={dockToTaskbar} aria-label={dockTitle} title={dockTitle}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 7.5h7a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z" /><path d="M8 10.3v1.6" />{dockToTaskbar ? <path d="M5.5 7.5V5a2.5 2.5 0 0 1 5 0v2.5" /> : <path d="M5.5 7.5V5a2.5 2.5 0 0 1 4.9-.7" />}</svg></button>
     <button className="compact-restore" onClick={() => void toggleCompactLayout(false)} aria-label="Restore HORUS window" title="Restore"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 10 5-5 5 5" /></svg></button>
   </div>;

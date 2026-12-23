@@ -321,11 +321,15 @@ fn keep_compact_window_above_taskbar(hwnd: *mut std::ffi::c_void) -> Result<(), 
     use windows::Win32::{
         Foundation::HWND,
         UI::WindowsAndMessaging::{
-            SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE,
+            IsWindowVisible, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE,
             SWP_SHOWWINDOW,
         },
     };
 
+    // A bar the user sent to the tray stays there; SWP_SHOWWINDOW would bring it back.
+    if !unsafe { IsWindowVisible(HWND(hwnd)) }.as_bool() {
+        return Ok(());
+    }
     unsafe {
         SetWindowPos(
             HWND(hwnd),
@@ -1429,6 +1433,21 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Tray "Reset": brings HORUS back as the full dashboard, centered and focused, from
+/// compact mode or from a position off screen. The frontend owns the layout settings
+/// (frame mode, compact preference), so it performs the switch on this event.
+fn reset_main_window(app: &tauri::AppHandle) {
+    show_main_window(app);
+    let _ = app.emit("reset-layout", ());
+}
+
+/// Mini bar "hide" button: sends HORUS to the tray (telemetry pauses). Opening it again
+/// from the tray brings the mini bar back at the same place, on top.
+#[tauri::command]
+fn hide_to_tray(app: tauri::AppHandle) {
+    hide_main_window(&app);
+}
+
 fn hide_main_window(app: &tauri::AppHandle) {
     publish_monitoring_state(app, false);
     if let Some(window) = app.get_webview_window("main") {
@@ -1640,13 +1659,15 @@ fn main() {
             get_network_identity,
             set_monitoring_active,
             set_window_frame,
-            set_compact_layout
+            set_compact_layout,
+            hide_to_tray
         ])
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Open HORUS", true, None::<&str>)?;
             let hide_item = MenuItem::with_id(app, "hide", "Hide", true, None::<&str>)?;
+            let reset_item = MenuItem::with_id(app, "reset", "Reset to full view", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_item, &hide_item, &quit_item])?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &hide_item, &reset_item, &quit_item])?;
 
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().expect("application icon").clone())
@@ -1656,6 +1677,7 @@ fn main() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_main_window(app),
                     "hide" => hide_main_window(app),
+                    "reset" => reset_main_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })

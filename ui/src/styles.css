@@ -110,13 +110,16 @@ h1 { font-family: "HORUS Display", "Segoe UI Variable", "Segoe UI", sans-serif; 
 .compact-restore svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .compact-restore:hover { color: var(--heading); background: color-mix(in srgb, var(--accent) 18%, transparent); }
 /* Taskbar lock toggle and the docked (taskbar-height) variant of the compact bar. */
+.compact-hide { width: 30px; height: 30px; flex: 0 0 30px; display: grid; place-items: center; margin-left: 5px; padding: 0; border: 1px solid var(--line); border-radius: 6px; color: var(--info); background: transparent; cursor: pointer; }
+.compact-hide svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.compact-hide:hover { color: var(--heading); border-color: var(--line-strong); background: color-mix(in srgb, var(--accent) 10%, transparent); }
 .compact-dock { width: 30px; height: 30px; flex: 0 0 30px; display: grid; place-items: center; margin-left: 5px; padding: 0; border: 1px solid var(--line); border-radius: 6px; color: var(--info); background: transparent; cursor: pointer; }
 .compact-dock svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .compact-dock:hover { color: var(--heading); border-color: var(--line-strong); }
 .compact-dock.active { color: var(--accent); border-color: var(--line-strong); background: color-mix(in srgb, var(--accent) 12%, transparent); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent); }
 .compact-dock.unavailable { color: var(--warning); border-style: dashed; box-shadow: none; }
 .compact-layout.taskbar-docked { padding: 2px 6px; border-radius: 6px; }
-.compact-layout.taskbar-docked .compact-move, .compact-layout.taskbar-docked .compact-dock { width: 26px; height: 26px; flex-basis: 26px; }
+.compact-layout.taskbar-docked .compact-move, .compact-layout.taskbar-docked .compact-hide, .compact-layout.taskbar-docked .compact-dock { width: 26px; height: 26px; flex-basis: 26px; }
 .compact-layout.taskbar-docked .compact-restore { width: 28px; height: 28px; flex-basis: 28px; }
 .compact-layout.taskbar-docked .compact-metric { height: 28px; gap: 2px; }
 .compact-layout.taskbar-docked .compact-move { cursor: ew-resize; }
