@@ -20,6 +20,9 @@ use tauri::{
     Emitter, Manager, WindowEvent,
 };
 
+#[cfg(windows)]
+mod pixelperch;
+
 struct TelemetryState {
     core_system: Mutex<System>,
     process_system: Mutex<System>,
@@ -118,6 +121,12 @@ static COMPACT_LAYOUT_ENABLED: AtomicBool = AtomicBool::new(false);
 static COMPACT_WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// True while the compact bar sits on top of the Windows taskbar.
 static TASKBAR_DOCKED: AtomicBool = AtomicBool::new(false);
+/// True while that place is the room PixelPerch's dock keeps (see `pixelperch.rs`).
+static IN_PIXELPERCH: AtomicBool = AtomicBool::new(false);
+/// True while the bar is hidden because PixelPerch's dock is tucked away.
+static TUCKED_WITH_DOCK: AtomicBool = AtomicBool::new(false);
+/// The bar's height in that room, as `set_compact_layout` last set it.
+static HEIGHT_IN_PIXELPERCH: AtomicU32 = AtomicU32::new(0);
 /// Bumped on every window move while docked; lets a pending snap notice newer moves.
 static DOCK_MOVE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -297,12 +306,12 @@ fn snap_docked_window(window: &tauri::Window, generation: u64) {
     let (Ok(Some(monitor)), Ok(position), Ok(size)) = (window.current_monitor(), window.outer_position(), window.outer_size()) else {
         return;
     };
-    let monitor_rect = ScreenRect {
-        left: monitor.position().x,
-        top: monitor.position().y,
-        right: monitor.position().x + monitor.size().width as i32,
-        bottom: monitor.position().y + monitor.size().height as i32,
-    };
+    let monitor_rect = monitor_rect(&monitor);
+    if IN_PIXELPERCH.load(Ordering::Acquire) {
+        pixelperch::move_to(monitor_rect);
+        follow_pixelperch(window.app_handle());
+        return;
+    }
     let Some(taskbar) = taskbar_rect_within(monitor_rect) else {
         return;
     };
@@ -314,6 +323,86 @@ fn snap_docked_window(window: &tauri::Window, generation: u64) {
     if height != size.height {
         let _ = window.set_size(tauri::PhysicalSize::new(size.width, height));
     }
+}
+
+fn monitor_rect(monitor: &tauri::Monitor) -> ScreenRect {
+    let (position, size) = (monitor.position(), monitor.size());
+    ScreenRect {
+        left: position.x,
+        top: position.y,
+        right: position.x + size.width as i32,
+        bottom: position.y + size.height as i32,
+    }
+}
+
+/// Space around the docked bar, in physical pixels.
+fn dock_inset(scale: f64) -> i32 {
+    (3.0 * scale).round() as i32
+}
+
+/// Hides the bar with PixelPerch's dock, or shows it again, without taking focus.
+#[cfg(windows)]
+fn tuck_with_dock(hwnd: *mut std::ffi::c_void, tucked: bool) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNA},
+    };
+    if TUCKED_WITH_DOCK.swap(tucked, Ordering::AcqRel) != tucked {
+        let _ = unsafe { ShowWindow(HWND(hwnd), if tucked { SW_HIDE } else { SW_SHOWNA }) };
+    }
+}
+
+/// Keeps the locked bar in the room PixelPerch's dock has for it. Getting into that room
+/// or out of it goes through `set_compact_layout`, which the frontend calls again.
+#[cfg(windows)]
+fn follow_pixelperch(app: &tauri::AppHandle) {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock();
+    if !COMPACT_LAYOUT_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(window) = app.get_webview_window("main") else { return };
+    // Hidden by the user: it stays in the tray.
+    if !TUCKED_WITH_DOCK.load(Ordering::Acquire) && !window.is_visible().unwrap_or(false) {
+        return;
+    }
+    let (Ok(hwnd), Ok(Some(monitor)), Ok(position), Ok(size)) =
+        (window.hwnd(), window.current_monitor(), window.outer_position(), window.inner_size())
+    else {
+        return;
+    };
+    let was_in = IN_PIXELPERCH.load(Ordering::Acquire);
+    let Some(slot) = pixelperch::slot_on(monitor_rect(&monitor)) else {
+        if was_in && !pixelperch::waiting() && !left_mouse_button_down() {
+            let _ = app.emit("taskbar-lock-changed", ());
+        }
+        return;
+    };
+    let rect = slot.rect();
+    let inset = dock_inset(monitor.scale_factor());
+    let width = rect.right - rect.left - inset * 2;
+    let (x, y, height) = docked_bar_frame(rect, rect.left, width, inset);
+    // The smallest height the window may have is set there too.
+    if !was_in || height != HEIGHT_IN_PIXELPERCH.load(Ordering::Acquire) {
+        let _ = app.emit("taskbar-lock-changed", ());
+        return;
+    }
+    if !slot.shown {
+        tuck_with_dock(hwnd.0, true);
+        return;
+    }
+    // While it is dragged, its place is found on release.
+    if !left_mouse_button_down() && (x, y) != (position.x, position.y) {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    }
+    if TUCKED_WITH_DOCK.load(Ordering::Acquire) {
+        tuck_with_dock(hwnd.0, false);
+        publish_monitoring_state(app, true);
+    }
+    if (width as u32, height) != (size.width, size.height) {
+        let _ = window.set_size(tauri::PhysicalSize::new(width as u32, height));
+    }
+    raise_compact_window(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() });
 }
 
 #[cfg(windows)]
@@ -1430,6 +1519,8 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
         publish_monitoring_state(app, true);
+        #[cfg(windows)]
+        pixelperch::set_in_tray(false);
     }
 }
 
@@ -1450,6 +1541,11 @@ fn hide_to_tray(app: tauri::AppHandle) {
 
 fn hide_main_window(app: &tauri::AppHandle) {
     publish_monitoring_state(app, false);
+    #[cfg(windows)]
+    {
+        TUCKED_WITH_DOCK.store(false, Ordering::Release);
+        pixelperch::set_in_tray(true);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
@@ -1518,17 +1614,27 @@ fn set_compact_layout(
             old_position.y + (old_size.height as i32 - physical_height as i32) / 2
         }
         .clamp(monitor_position.y, (monitor_bottom - physical_height as i32).max(monitor_position.y));
-        let monitor_rect = ScreenRect {
-            left: monitor_position.x,
-            top: monitor_position.y,
-            right: monitor_right,
-            bottom: monitor_bottom,
+        let monitor_rect = monitor_rect(&monitor);
+        let inset = dock_inset(scale);
+        // PixelPerch's dock comes first: it replaces the Windows taskbar.
+        #[cfg(windows)]
+        let slot = if dock_to_taskbar.unwrap_or(false) {
+            pixelperch::lock((physical_width as f64 / scale).ceil() as u32 + 6, monitor_rect);
+            pixelperch::slot_on(monitor_rect)
+        } else {
+            pixelperch::unlock();
+            None
         };
         #[cfg(windows)]
-        let dock = if dock_to_taskbar.unwrap_or(false) && !taskbar_auto_hides() {
-            taskbar_rect_within(monitor_rect)
-        } else {
-            None
+        let dock = match slot {
+            Some(slot) => Some(slot.rect()),
+            None if dock_to_taskbar.unwrap_or(false) && !taskbar_auto_hides() => taskbar_rect_within(monitor_rect),
+            None => None,
+        };
+        #[cfg(windows)]
+        let (x, physical_width) = match slot.map(|slot| slot.rect()) {
+            Some(rect) => (rect.left, (rect.right - rect.left - inset * 2).max(1) as u32),
+            None => (x, physical_width),
         };
         #[cfg(not(windows))]
         let dock: Option<ScreenRect> = {
@@ -1536,7 +1642,7 @@ fn set_compact_layout(
             None
         };
         let (x, y, physical_height) = match dock {
-            Some(taskbar) => docked_bar_frame(taskbar, x, physical_width as i32, (3.0 * scale).round() as i32),
+            Some(taskbar) => docked_bar_frame(taskbar, x, physical_width as i32, inset),
             None => (x, y, physical_height),
         };
         window
@@ -1572,11 +1678,24 @@ fn set_compact_layout(
         COMPACT_LAYOUT_ENABLED.store(true, Ordering::Release);
         TASKBAR_DOCKED.store(dock.is_some(), Ordering::Release);
         window.show().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        {
+            HEIGHT_IN_PIXELPERCH.store(physical_height, Ordering::Release);
+            IN_PIXELPERCH.store(slot.is_some(), Ordering::Release);
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+            tuck_with_dock(hwnd.0, slot.is_some_and(|slot| !slot.shown));
+        }
         return Ok(dock.is_some());
     } else {
         COMPACT_LAYOUT_ENABLED.store(false, Ordering::Release);
         TASKBAR_DOCKED.store(false, Ordering::Release);
         COMPACT_WINDOW.store(0, Ordering::Release);
+        #[cfg(windows)]
+        {
+            IN_PIXELPERCH.store(false, Ordering::Release);
+            pixelperch::unlock();
+            tuck_with_dock(window.hwnd().map_err(|error| error.to_string())?.0, false);
+        }
         window
             .set_always_on_top(false)
             .map_err(|error| error.to_string())?;
@@ -1678,7 +1797,11 @@ fn main() {
                     "show" => show_main_window(app),
                     "hide" => hide_main_window(app),
                     "reset" => reset_main_window(app),
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        #[cfg(windows)]
+                        pixelperch::unlock();
+                        app.exit(0)
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1693,13 +1816,17 @@ fn main() {
                     }
                 })
                 .build(app)?;
+            #[cfg(windows)]
+            {
+                let app = app.handle().clone();
+                pixelperch::follow(move || follow_pixelperch(&app));
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                publish_monitoring_state(window.app_handle(), false);
-                let _ = window.hide();
+                hide_main_window(window.app_handle());
             }
             WindowEvent::Resized(_) => {
                 let active =
