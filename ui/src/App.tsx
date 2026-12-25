@@ -47,6 +47,8 @@ function App() {
   const [dockToTaskbar, setDockToTaskbar] = useState(() => localStorage.getItem(TASKBAR_DOCK_KEY) === 'true');
   /** Whether the bar actually docked (false when the taskbar auto-hides or sits on a side). */
   const [taskbarDocked, setTaskbarDocked] = useState(false);
+  /** Counts how often PixelPerch's dock made or took back the bar's room. */
+  const [lockRevision, setLockRevision] = useState(0);
   const [decorations, setDecorations] = useState(() => localStorage.getItem(FRAME_KEY) === 'true');
   const [settingsBlur, setSettingsBlur] = useState(() => localStorage.getItem(SETTINGS_BLUR_KEY) === 'true');
   const [hieroglyphMotion, setHieroglyphMotion] = useState(() => localStorage.getItem(HIEROGLYPH_MOTION_KEY) !== 'false');
@@ -341,7 +343,10 @@ function App() {
 
   const memoryPercent = percent(snapshot?.usedMemoryBytes, snapshot?.totalMemoryBytes);
   const sortedDisks = useMemo(() => [...(snapshot?.disks ?? [])].sort((left, right) => (left.mountPoint || left.name).localeCompare(right.mountPoint || right.name)), [snapshot?.disks]);
-  const compactWidth = 372 + sortedDisks.length * 56 + (snapshot?.gpuMemoryBytes ? 96 : 0);
+  // Without a sample yet (just back from the tray) the bar keeps the width it had.
+  const lastCompactWidth = useRef(372);
+  if (snapshot) lastCompactWidth.current = 372 + sortedDisks.length * 56 + (snapshot.gpuMemoryBytes ? 96 : 0);
+  const compactWidth = lastCompactWidth.current;
   const latestGpuSample = timeline.at(-1);
   const compactGpuPercent = latestGpuSample && latestGpuSample.timestampMs === snapshot?.timestampMs
     ? latestGpuSample.gpu
@@ -360,7 +365,14 @@ function App() {
     void invoke<boolean>('set_compact_layout', { compact: true, width: compactWidth, decorations, dockToTaskbar })
       .then((docked) => setTaskbarDocked(docked))
       .catch((error) => console.error('Compact layout width could not be updated:', error));
-  }, [compactLayout, compactWidth, decorations, dockToTaskbar]);
+  }, [compactLayout, compactWidth, decorations, dockToTaskbar, lockRevision]);
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: UnlistenFn | undefined;
+    void listen('taskbar-lock-changed', () => setLockRevision((revision) => revision + 1)).then((stop) => { if (disposed) stop(); else unlisten = stop; });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
   // Tray "Reset to full view": leave compact mode and re-center the full dashboard.
   const toggleCompactLayoutRef = useRef(toggleCompactLayout);
   toggleCompactLayoutRef.current = toggleCompactLayout;
@@ -377,7 +389,7 @@ function App() {
   });
   const dockTitle = !dockToTaskbar ? 'Lock onto the taskbar'
     : taskbarDocked ? 'Unlock from the taskbar'
-      : 'Taskbar lock is on but unavailable here (taskbar auto-hides or sits on a side). Click to turn it off.';
+      : 'Taskbar lock is on but unavailable here (taskbar auto-hides or sits on a side). With PixelPerch, switch on "HORUS on the dock" in its settings. Click to turn it off.';
   const updateLabel = updatePhase === 'available' && availableUpdate ? `UPDATE v${availableUpdate.version}`
     : updatePhase === 'downloading' ? `DOWNLOADING ${updateProgress}%`
       : updatePhase === 'installing' ? 'INSTALLING UPDATE'
